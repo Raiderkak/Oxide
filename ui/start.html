@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>Новая вкладка</title>
+<style>
+  :root { --bg: #0e0e10; --text: #ececf0; --muted: #85858f; --w: 255,255,255; --accent: #8b7cf6;
+          --ease: cubic-bezier(.2,.8,.2,1); }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) { --bg: #f6f6f8; --text: #1b1b20; --muted: #6b6b76; --w: 0,0,0; }
+  }
+  :root[data-theme="light"] { --bg: #f6f6f8; --text: #1b1b20; --muted: #6b6b76; --w: 0,0,0; }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Segoe UI Variable", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+
+  .orb { position: fixed; width: 60vmax; height: 60vmax; border-radius: 50%; filter: blur(90px);
+         opacity: .26; will-change: transform; pointer-events: none; }
+  .o1 { background: var(--accent); left: -15vmax; top: -22vmax; animation: drift1 28s ease-in-out infinite alternate; }
+  .o2 { background: #fb923c; right: -20vmax; bottom: -30vmax; opacity: .15;
+        animation: drift2 34s ease-in-out infinite alternate; }
+  @keyframes drift1 { to { transform: translate(18vmax, 12vmax) scale(1.15); } }
+  @keyframes drift2 { to { transform: translate(-16vmax, -10vmax) scale(1.1); } }
+
+  main { position: relative; height: 100%; display: flex; flex-direction: column; align-items: center;
+         justify-content: center; padding: 0 24px 8vh; }
+  #time { font-size: clamp(64px, 11vw, 128px); font-weight: 200; letter-spacing: -.03em; line-height: 1;
+          animation: rise .7s var(--ease) both; }
+  #hello { font-size: 16px; color: var(--muted); margin: 10px 0 26px; animation: rise .7s .08s var(--ease) both; }
+
+  form { width: min(600px, 100%); animation: rise .7s .16s var(--ease) both; }
+  input { width: 100%; height: 54px; border: 0; outline: 0; border-radius: 27px; padding: 0 26px;
+          font-size: 16px; color: var(--text); background: rgba(var(--w), .07); backdrop-filter: blur(14px);
+          transition: background .2s, box-shadow .25s, transform .25s var(--ease); }
+  input:hover { background: rgba(var(--w), .10); }
+  input:focus { background: rgba(var(--w), .12); transform: translateY(-1px);
+                box-shadow: 0 0 0 1.5px var(--accent), 0 10px 40px -12px var(--accent); }
+  input::placeholder { color: var(--muted); }
+
+  #sites { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 10px;
+           width: min(640px, 100%); margin-top: 34px; }
+  .site { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 14px 6px;
+          border: 0; border-radius: 16px; background: transparent; color: var(--text); cursor: pointer;
+          transition: background .15s, transform .2s var(--ease); }
+  .site:hover { background: rgba(var(--w), .07); transform: translateY(-3px); }
+  .site:active { transform: scale(.96); }
+  .ico { width: 44px; height: 44px; border-radius: 14px; display: grid; place-items: center;
+         font-weight: 600; font-size: 18px; color: #fff; background: hsl(var(--h) 55% 52%); }
+  .name { max-width: 100%; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden;
+          text-overflow: ellipsis; }
+
+  @keyframes rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition-duration: .01ms !important; } }
+</style></head><body>
+  <div class="orb o1"></div><div class="orb o2"></div>
+  <main>
+    <div id="time"></div>
+    <div id="hello"></div>
+    <form id="f"><input id="q" placeholder="Поиск или адрес" autocomplete="off" spellcheck="false" autofocus></form>
+    <div id="sites"></div>
+  </main>
+
+  <script>
+    // Data injected by the browser before the page loads.
+    const S = window.__rbStart || {};
+    if (S.theme && S.theme !== 'auto') document.documentElement.setAttribute('data-theme', S.theme);
+    if (S.accent) document.documentElement.style.setProperty('--accent', S.accent);
+
+    const timeEl = document.getElementById('time');
+    const helloEl = document.getElementById('hello');
+    const pad = n => String(n).padStart(2, '0');
+    function tick() {
+      const d = new Date(), h = d.getHours();
+      timeEl.textContent = pad(h) + ':' + pad(d.getMinutes());
+      const greet = h < 5 ? 'Доброй ночи' : h < 12 ? 'Доброе утро' : h < 18 ? 'Добрый день' : 'Добрый вечер';
+      helloEl.textContent = greet + ' · ' + d.toLocaleDateString('ru-RU', { weekday: 'long', day: 'numeric', month: 'long' });
+    }
+    tick();
+    setInterval(tick, 10000);
+
+    // location.replace keeps the (non-restorable) start page out of the back history.
+    const go = text => {
+      const v = text.trim();
+      if (!v) return;
+      let url;
+      if (v.includes('://')) url = v;
+      else if (/^[^\s]+\.[^\s]{2,}$/.test(v)) url = 'https://' + v;
+      else url = (S.search || 'https://duckduckgo.com/?q=') + encodeURIComponent(v);
+      location.replace(url);
+    };
+    const q = document.getElementById('q');
+    document.getElementById('f').addEventListener('submit', e => { e.preventDefault(); go(q.value); });
+    q.focus();
+
+    // Top sites: bookmarks and most visited pages, padded with a few defaults.
+    const hostOf = u => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } };
+    const originOf = u => { try { return new URL(u).origin; } catch { return u; } };
+    const hue = s => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
+
+    const list = [], seen = new Set();
+    const add = url => {
+      const host = hostOf(url);
+      if (!host || seen.has(host)) return;
+      seen.add(host);
+      list.push({ host, url: originOf(url) });
+    };
+    (S.sites || []).forEach(s => add(s.url));
+    ['https://github.com', 'https://www.youtube.com', 'https://www.wikipedia.org',
+     'https://www.reddit.com', 'https://web.telegram.org', 'https://yandex.ru'].forEach(u => { if (list.length < 6) add(u); });
+
+    const sitesEl = document.getElementById('sites');
+    list.slice(0, 12).forEach((s, i) => {
+      const b = document.createElement('button');
+      b.className = 'site';
+      b.style.setProperty('--h', hue(s.host));
+      b.style.animation = 'rise .5s ' + (0.25 + i * 0.04) + 's var(--ease) both';
+      const ico = document.createElement('div');
+      ico.className = 'ico';
+      ico.textContent = s.host[0].toUpperCase();
+      const name = document.createElement('div');
+      name.className = 'name';
+      name.textContent = s.host;
+      b.append(ico, name);
+      b.onclick = () => location.replace(s.url);
+      sitesEl.append(b);
+    });
+  </script>
+</body></html>

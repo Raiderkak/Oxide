@@ -1,0 +1,80 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  :root { --bg: #0e0e10; --text: #ececef; --muted: #85858f; --accent: #8b7cf6;
+          --ease: cubic-bezier(.2,.8,.2,1); }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Segoe UI Variable", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased; }
+  html, body { height: 100%; background: var(--bg); overflow: hidden; }
+  body { position: relative; display: flex; align-items: center; gap: 4px; padding: 0 12px 0 10px; }
+
+  button { width: 32px; height: 32px; display: grid; place-items: center; border: 0; border-radius: 9px;
+           background: transparent; color: var(--muted); cursor: pointer;
+           transition: background .15s, color .15s, transform .12s; }
+  button:hover { background: rgba(var(--w),.07); color: var(--text); }
+  button:active { transform: scale(.9); }
+  svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2;
+        stroke-linecap: round; stroke-linejoin: round; }
+  #reload svg { transition: transform .45s var(--ease); }
+  #reload:active svg { transform: rotate(180deg); transition-duration: 0s; }
+
+  .wrap { flex: 1; display: flex; justify-content: center; margin-left: 6px; }
+  #url { width: min(560px, 100%); height: 34px; border: 0; outline: 0; border-radius: 17px; padding: 0 18px;
+         color: var(--text); font-size: 13px; text-align: center; background: rgba(var(--w),.06);
+         transition: width .35s var(--ease), background .2s, box-shadow .2s; }
+  #url:hover { background: rgba(var(--w),.09); }
+  #url:focus { width: 100%; text-align: left; background: rgba(var(--w),.1);
+               box-shadow: 0 0 0 1.5px var(--accent); }
+  #url::placeholder { color: var(--muted); }
+
+  #star.on svg { fill: var(--accent); stroke: var(--accent); animation: pop .38s var(--ease); }
+  @keyframes pop { 0% { transform: scale(.6); } 60% { transform: scale(1.3); } 100% { transform: none; } }
+
+  #bar { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; overflow: hidden;
+         opacity: 0; transition: opacity .3s; pointer-events: none; }
+  #bar::before { content: ""; position: absolute; inset: 0; width: 35%; background: var(--accent);
+                 border-radius: 2px; will-change: transform; animation: slide 1.1s ease-in-out infinite; animation-play-state: paused; }
+  body.loading #bar { opacity: 1; }
+  body.loading #bar::before { animation-play-state: running; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+
+  @media (prefers-reduced-motion: reduce) { * { transition-duration: .01ms !important; animation: none !important; } }
+</style>
+<style>
+  :root { --w: 255,255,255; }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) { --w: 0,0,0; --bg: #f6f6f8; --side: #ececf0; --text: #1b1b20; --muted: #6b6b76; }
+  }
+  :root[data-theme="light"] { --w: 0,0,0; --bg: #f6f6f8; --side: #ececf0; --text: #1b1b20; --muted: #6b6b76; }
+</style></head><body>
+  <button title="Назад" onclick="ipc.postMessage('back')"><svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg></button>
+  <button title="Вперёд" onclick="ipc.postMessage('forward')"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+  <button id="reload" title="Обновить" onclick="ipc.postMessage('reload')"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/></svg></button>
+  <div class="wrap"><input id="url" placeholder="Поиск или адрес" spellcheck="false" autocomplete="off"></div>
+  <button id="star" title="Закладка (Ctrl+D)" onclick="ipc.postMessage('bookmark')"><svg viewBox="0 0 24 24"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8-6.2-3.2-6.2 3.2L7 14.2 2 9.3l6.9-1z"/></svg></button>
+  <div id="bar"></div>
+
+  <script>
+    const input = document.getElementById('url');
+    let full = '';
+
+    const pretty = u => {
+      try { const x = new URL(u); if (x.protocol.startsWith('http')) return x.hostname.replace(/^www\./, ''); } catch {}
+      return u;
+    };
+
+    input.addEventListener('focus', () => { input.value = full; input.select(); });
+    input.addEventListener('blur', () => { input.value = pretty(full); });
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { ipc.postMessage('go:' + input.value); input.blur(); }
+      if (e.key === 'Escape') input.blur();
+    });
+
+    function setUrl(u) { full = u; if (document.activeElement !== input) input.value = pretty(u); }
+    function setStarred(on) { document.getElementById('star').classList.toggle('on', on); }
+    function setTheme(t) { if (t === 'auto') document.documentElement.removeAttribute('data-theme'); else document.documentElement.setAttribute('data-theme', t); }
+    function setAccent(c) { document.documentElement.style.setProperty('--accent', c); }
+    function setLoading(on) { document.body.classList.toggle('loading', on); }
+
+    ipc.postMessage('ready');
+  </script>
+</body></html>

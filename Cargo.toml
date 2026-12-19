@@ -1,0 +1,20 @@
+[package]
+name = "oxide"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tao = "0.32"
+wry = "0.50"
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+self_update = { version = "0.41", default-features = false, features = ["rustls", "archive-zip", "compression-zip-deflate"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

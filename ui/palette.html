@@ -1,0 +1,145 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  :root { --bg: #151518; --text: #ececef; --muted: #85858f; --accent: #8b7cf6;
+          --hover: rgba(var(--w),.06); --ease: cubic-bezier(.2,.8,.2,1); }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Segoe UI Variable", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased; user-select: none; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+  body { display: flex; flex-direction: column; border: 1px solid rgba(var(--w),.09); }
+  body.open .box { animation: pop .22s var(--ease); }
+  .box { display: flex; flex-direction: column; height: 100%; }
+
+  .search { display: flex; align-items: center; gap: 12px; height: 56px; padding: 0 18px;
+            border-bottom: 1px solid rgba(var(--w),.07); }
+  .search svg { flex: none; width: 18px; height: 18px; color: var(--muted); }
+  input { flex: 1; height: 100%; border: 0; outline: 0; background: transparent; color: var(--text);
+          font-size: 16px; user-select: text; }
+  input::placeholder { color: var(--muted); }
+
+  #list { flex: 1; overflow-y: auto; padding: 8px; scrollbar-width: none; }
+  #list::-webkit-scrollbar { display: none; }
+  .item { position: relative; display: flex; align-items: center; gap: 12px; height: 46px; padding: 0 12px;
+          border-radius: 10px; cursor: pointer; transition: background .12s; }
+  .item.sel { background: var(--hover); }
+  .item.sel::before { content: ""; position: absolute; left: 0; top: 13px; bottom: 13px; width: 2px;
+                      border-radius: 2px; background: var(--accent); }
+  .item.enter { animation: rise .24s var(--ease) both; animation-delay: calc(var(--i) * 18ms); }
+  .ico { flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px;
+         background: rgba(var(--w),.05); color: var(--muted); }
+  .ico svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2;
+             stroke-linecap: round; stroke-linejoin: round; }
+  .item.sel .ico { color: var(--accent); }
+  .txt { flex: 1; min-width: 0; }
+  .ttl { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tag { flex: none; font-size: 11px; color: var(--muted); }
+  .empty { padding: 28px; text-align: center; color: var(--muted); font-size: 13px; }
+
+  .foot { display: flex; gap: 16px; height: 34px; align-items: center; padding: 0 18px;
+          border-top: 1px solid rgba(var(--w),.07); color: var(--muted); font-size: 11px; }
+
+  @keyframes pop { from { opacity: 0; transform: translateY(8px) scale(.985); } to { opacity: 1; transform: none; } }
+  @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition-duration: .01ms !important; } }
+</style>
+<style>
+  :root { --w: 255,255,255; }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) { --w: 0,0,0; --bg: #ffffff; --side: #ececf0; --text: #1b1b20; --muted: #6b6b76; }
+  }
+  :root[data-theme="light"] { --w: 0,0,0; --bg: #ffffff; --side: #ececf0; --text: #1b1b20; --muted: #6b6b76; }
+</style></head><body>
+  <div class="box">
+    <div class="search">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      <input id="q" placeholder="Поиск, адрес или команда" spellcheck="false" autocomplete="off">
+    </div>
+    <div id="list"></div>
+    <div class="foot"><span>↑↓ выбор</span><span>Enter открыть</span><span>Esc закрыть</span></div>
+  </div>
+
+  <script>
+    const q = document.getElementById('q');
+    const list = document.getElementById('list');
+    const ICONS = {
+      go:       '<path d="M5 12h14M13 6l6 6-6 6"/>',
+      tab:      '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3 10h18"/>',
+      bookmark: '<path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8-6.2-3.2-6.2 3.2L7 14.2 2 9.3l6.9-1z"/>',
+      history:  '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+      cmd:      '<path d="M4 17l6-6-6-6M12 19h8"/>'
+    };
+    const TAGS = { go: '', tab: 'Вкладка', bookmark: 'Закладка', history: 'История', cmd: 'Команда' };
+
+    let items = [], sel = 0, firstRender = true, timer = 0;
+
+    const clean = u => u.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '');
+    const looksLikeUrl = s => /^[^\s]+\.[^\s]{2,}$/.test(s) || s.includes('://');
+
+    function all() {
+      const text = q.value.trim();
+      const out = [];
+      if (text) out.push({ kind: 'go', title: (looksLikeUrl(text) ? 'Открыть ' : 'Искать ') + '«' + text + '»', sub: '', raw: text });
+      return out.concat(items);
+    }
+
+    function render() {
+      const rows = all();
+      if (sel >= rows.length) sel = Math.max(0, rows.length - 1);
+      list.innerHTML = '';
+      if (!rows.length) { list.innerHTML = '<div class="empty">Ничего не найдено</div>'; return; }
+      rows.forEach((it, i) => {
+        const el = document.createElement('div');
+        el.className = 'item' + (i === sel ? ' sel' : '') + (firstRender ? ' enter' : '');
+        el.style.setProperty('--i', i);
+        el.innerHTML = '<div class="ico"><svg viewBox="0 0 24 24">' + (ICONS[it.kind] || ICONS.cmd) + '</svg></div>' +
+                       '<div class="txt"><div class="ttl"></div><div class="sub"></div></div><div class="tag"></div>';
+        el.querySelector('.ttl').textContent = it.title || clean(it.sub || '');
+        el.querySelector('.sub').textContent = it.kind === 'cmd' || it.kind === 'go' ? '' : clean(it.sub || '');
+        el.querySelector('.tag').textContent = TAGS[it.kind] || '';
+        el.onmousemove = () => { if (sel !== i) { sel = i; mark(); } };
+        el.onclick = () => choose(it);
+        list.append(el);
+      });
+      firstRender = false;
+    }
+
+    function mark() {
+      [...list.children].forEach((c, i) => c.classList.toggle('sel', i === sel));
+      const el = list.children[sel];
+      if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
+    }
+
+    function choose(it) {
+      if (!it) return;
+      if (it.kind === 'go') ipc.postMessage('go:' + it.raw);
+      else ipc.postMessage('act:' + it.act);
+    }
+
+    function setItems(next) { items = next; render(); }
+    function openPalette() {
+      q.value = ''; sel = 0; firstRender = true;
+      document.body.classList.remove('open'); void document.body.offsetWidth; document.body.classList.add('open');
+      q.focus();
+    }
+    function setTheme(t) { if (t === 'auto') document.documentElement.removeAttribute('data-theme'); else document.documentElement.setAttribute('data-theme', t); }
+    function setAccent(c) { document.documentElement.style.setProperty('--accent', c); }
+
+    q.addEventListener('input', () => {
+      sel = 0;
+      clearTimeout(timer);
+      timer = setTimeout(() => ipc.postMessage('q:' + q.value), 40);
+      render();
+    });
+
+    window.addEventListener('keydown', e => {
+      const n = all().length;
+      if (e.key === 'ArrowDown') { e.preventDefault(); sel = (sel + 1) % Math.max(n, 1); mark(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); sel = (sel - 1 + Math.max(n, 1)) % Math.max(n, 1); mark(); }
+      else if (e.key === 'Enter') { e.preventDefault(); choose(all()[sel]); }
+      else if (e.key === 'Escape' || (e.ctrlKey && e.key.toLowerCase() === 'k')) { e.preventDefault(); ipc.postMessage('close'); }
+    });
+
+    window.addEventListener('blur', () => ipc.postMessage('close'));
+    ipc.postMessage('ready');
+  </script>
+</body></html>

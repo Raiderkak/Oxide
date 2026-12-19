@@ -1,0 +1,4 @@
+/target
+/installer/output
+*.zip
+.DS_Store
