@@ -1,0 +1,81 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  /*OXIDE_FONT*/
+  :root { --bg: #1c1c21; --text: #ececef; --muted: #85858f; --accent: #8b7cf6; --w: 255,255,255;
+          --ease: cubic-bezier(.2,.8,.2,1); --spring: cubic-bezier(.34,1.56,.64,1); }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) { --bg: #ffffff; --text: #1b1b20; --muted: #6b6b76; --w: 0,0,0; }
+  }
+  :root[data-theme="light"] { --bg: #ffffff; --text: #1b1b20; --muted: #6b6b76; --w: 0,0,0; }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Inter", "SF Pro Text", "Segoe UI Variable", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased; user-select: none; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+  body { padding: 6px; border: 1px solid rgba(var(--w), .12); animation: pop .4s var(--spring); }
+
+  .item { position: relative; display: flex; align-items: center; gap: 12px; height: 44px; padding: 0 12px;
+          border-radius: 10px; cursor: pointer; transition: background .1s; }
+  .item.sel { background: rgba(var(--w), .08); }
+  .item.sel::before { content: ""; position: absolute; left: 0; top: 13px; bottom: 13px; width: 2px;
+                      border-radius: 2px; background: var(--accent); }
+  .ico { flex: none; width: 24px; height: 24px; display: grid; place-items: center; color: var(--muted); }
+  .item.sel .ico { color: var(--accent); }
+  .ico svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2;
+             stroke-linecap: round; stroke-linejoin: round; }
+  .txt { flex: 1; min-width: 0; }
+  .ttl { font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  @keyframes pop { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+</style></head><body>
+  <div id="list"></div>
+  <script>
+    const L = window.__look || {};
+    if (L.theme && L.theme !== 'auto') document.documentElement.setAttribute('data-theme', L.theme);
+    if (L.accent) document.documentElement.style.setProperty('--accent', L.accent);
+
+    const ICONS = {
+      go:       '<path d="M5 12h14M13 6l6 6-6 6"/>',
+      bookmark: '<path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8-6.2-3.2-6.2 3.2L7 14.2 2 9.3l6.9-1z"/>',
+      history:  '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'
+    };
+    const list = document.getElementById('list');
+    const clean = u => (u || '').replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '');
+    const looksLikeUrl = s => /^[^\s]+\.[^\s]{2,}$/.test(s) || s.includes('://');
+    let items = [], sel = 0;
+
+    function render(query) {
+      list.innerHTML = '';
+      items.forEach((it, i) => {
+        const el = document.createElement('div');
+        el.className = 'item' + (i === sel ? ' sel' : '');
+        el.innerHTML = '<div class="ico"><svg viewBox="0 0 24 24">' + (ICONS[it.kind] || ICONS.history) +
+                       '</svg></div><div class="txt"><div class="ttl"></div><div class="sub"></div></div>';
+        const isGo = it.kind === 'go';
+        el.querySelector('.ttl').textContent = isGo
+          ? (looksLikeUrl(query) ? 'Открыть ' : 'Искать ') + '«' + query + '»'
+          : (it.title || clean(it.url));
+        el.querySelector('.sub').textContent = isGo ? '' : clean(it.url);
+        // mousedown (not click) so the address bar keeps focus
+        el.addEventListener('mousedown', e => { e.preventDefault(); ipc.postMessage('pick:' + i); });
+        el.addEventListener('mousemove', () => {
+          if (sel !== i) { sel = i; mark(); ipc.postMessage('hover:' + i); }
+        });
+        list.append(el);
+      });
+    }
+    function mark() { [...list.children].forEach((c, i) => c.classList.toggle('sel', i === sel)); }
+
+    let lastQuery = '';
+    function setItems(it, s, query) { items = it; sel = s; lastQuery = query; render(query); }
+    function setSel(s) { sel = s; mark(); }
+    function setTheme(t) {
+      if (t === 'auto') document.documentElement.removeAttribute('data-theme');
+      else document.documentElement.setAttribute('data-theme', t);
+    }
+    function setAccent(c) { document.documentElement.style.setProperty('--accent', c); }
+
+    ipc.postMessage('ready');
+  </script>
+</body></html>

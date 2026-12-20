@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  /*OXIDE_FONT*/
+  :root { --bg: #1c1c21; --text: #ececef; --accent: #8b7cf6; --w: 255,255,255; --ease: cubic-bezier(.2,.8,.2,1); --spring: cubic-bezier(.34,1.56,.64,1); }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) { --bg: #ffffff; --text: #1b1b20; --w: 0,0,0; }
+  }
+  :root[data-theme="light"] { --bg: #ffffff; --text: #1b1b20; --w: 0,0,0; }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Inter", "SF Pro Text", "Segoe UI Variable", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased; user-select: none; }
+  html, body { height: 100%; background: var(--bg); overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 0 16px;
+         color: var(--text); font-size: 13px; border: 1px solid rgba(var(--w), .12); }
+  .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+  #msg { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  body.pop { animation: pop .4s var(--spring); }
+  @keyframes pop { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+</style></head><body>
+  <i class="dot"></i><span id="msg"></span>
+  <script>
+    const L = window.__look || {};
+    if (L.theme && L.theme !== 'auto') document.documentElement.setAttribute('data-theme', L.theme);
+    if (L.accent) document.documentElement.style.setProperty('--accent', L.accent);
+    function show(m) {
+      document.getElementById('msg').textContent = m;
+      document.body.classList.remove('pop'); void document.body.offsetWidth; document.body.classList.add('pop');
+    }
+    show(L.msg || '');
+  </script>
+</body></html>

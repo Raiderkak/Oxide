@@ -5,32 +5,93 @@ mod updater;
 
 use db::Db;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use tao::platform::windows::WindowBuilderExtWindows;
 use tao::{
-    dpi::LogicalSize,
-    event::{Event, WindowEvent},
+    dpi::{LogicalSize, PhysicalPosition},
+    event::{ElementState, Event, MouseButton, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
-    window::{Icon, Window, WindowBuilder},
+    window::{CursorIcon, Icon, ResizeDirection, Window, WindowBuilder},
 };
 use wry::{
     dpi::{LogicalPosition, LogicalSize as WSize},
     PageLoadEvent, Rect, WebView, WebViewBuilder,
 };
 
-const SIDEBAR_FULL: f64 = 240.0;
-const SIDEBAR_COMPACT: f64 = 64.0;
-const TOOLBAR_H: f64 = 56.0;
+/// Thin frame around the window: it is also the grab zone for resizing.
+const BORDER: f64 = 3.0;
+/// Tab strip (40) + floating toolbar card (52).
+const CHROME_H: f64 = 92.0;
+const SETTINGS_W: f64 = 380.0;
 const PALETTE_W: f64 = 600.0;
 const PALETTE_H: f64 = 400.0;
 const BG: (u8, u8, u8, u8) = (14, 14, 16, 255);
+
 // Internal address of the built-in start page (rendered from ui/start.html).
 const START_URL: &str = "oxide://start";
 const DEFAULT_HOME: &str = START_URL;
+
 const START_HTML: &str = include_str!("../ui/start.html");
+const CHROME_HTML: &str = include_str!("../ui/chrome.html");
+const PALETTE_HTML: &str = include_str!("../ui/palette.html");
+const SETTINGS_HTML: &str = include_str!("../ui/settings.html");
+const TOAST_HTML: &str = include_str!("../ui/toast.html");
+const SUGGEST_HTML: &str = include_str!("../ui/suggest.html");
+const DOWNLOADS_HTML: &str = include_str!("../ui/downloads.html");
+const FIND_JS: &str = include_str!("../ui/find.js");
+const EXT_HTML: &str = include_str!("../ui/extensions.html");
+
+// Inter (SIL OFL), subset: Latin + Cyrillic + common symbols.
+const INTER_400: &[u8] = include_bytes!("../assets/inter-400.woff");
+const INTER_500: &[u8] = include_bytes!("../assets/inter-500.woff");
+const INTER_600: &[u8] = include_bytes!("../assets/inter-600.woff");
+
+// Asked of a sleep candidate: true if it should stay awake (playing media or typed text).
+const SLEEP_CHECK_JS: &str = r##"(() => { try { const media = [...document.querySelectorAll('video,audio')].some(m => !m.paused && !m.ended); const typed = [...document.querySelectorAll('textarea')].some(t => t.value && t.value.length > 0); return media || typed; } catch (e) { return false; } })()"##;
+
+const ZOOM_STEPS: &[f64] = &[0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+// Injected into every page: keyboard focus lives inside webviews,
+// so the window itself never sees these key presses.
+const HOTKEYS_JS: &str = r#"
+window.addEventListener('keydown', e => {
+  if (!e.ctrlKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === 'f' && !e.shiftKey) {
+    e.preventDefault();
+    if (window.__rbFind) window.__rbFind();
+    return;
+  }
+  let a = null;
+  if (k === 't') a = e.shiftKey ? 'reopen' : 'new';
+  else if (k === 'tab') a = e.shiftKey ? 'prev' : 'next';
+  else if (k === 'f' && e.shiftKey) a = 'zen';
+  else if (k === 'e' && e.shiftKey) a = 'reader';
+  else if (k === '=' || k === '+') a = 'zoomin';
+  else if (k === '-') a = 'zoomout';
+  else if (k === '0') a = 'zoomreset';
+  else a = { w: 'close', l: 'focus', r: 'reload', k: 'palette', d: 'bookmark', j: 'dlpanel', ',': 'settings' }[k];
+  if (a) { e.preventDefault(); window.ipc.postMessage('hk:' + a); }
+}, true);
+window.addEventListener('wheel', e => {
+  if (!e.ctrlKey) return;
+  e.preventDefault();
+  window.ipc.postMessage('hk:' + (e.deltaY < 0 ? 'zoomin' : 'zoomout'));
+}, { passive: false, capture: true });
+"#;
 
 // Right mouse button drag: left = back, right = forward, up = top, down = bottom.
 const GESTURES_JS: &str = r##"
 (() => {
+  if (window.__rbGestures === false) return;
   let down = false, sx = 0, sy = 0, moved = false, suppress = false;
   window.addEventListener('mousedown', e => {
     if (e.button === 2) { down = true; sx = e.clientX; sy = e.clientY; moved = false; }
@@ -61,20 +122,114 @@ const GESTURES_JS: &str = r##"
 const ADBLOCK_JS: &str = r##"
 (() => {
   if (!window.__rbAdblock) return;
-  const css = [
-    'ins.adsbygoogle', '[id^="google_ads"]', '[data-ad-slot]', '[data-google-query-id]',
-    'iframe[src*="doubleclick"]', 'iframe[src*="googlesyndication"]', 'iframe[src*="adservice"]',
-    '.ad-banner', '.adsbox', '.ad-container', '.advertisement', '#ad-wrapper'
-  ].join(',');
-  const style = document.createElement('style');
-  style.textContent = css + '{display:none!important}';
-  (document.head || document.documentElement).appendChild(style);
-  const bad = /doubleclick\.net|googlesyndication|googleadservices|adservice\.google|taboola|outbrain|adnxs|criteo|pubmatic|rubiconproject|moatads|amazon-adsystem/i;
+  const host = location.hostname.replace(/^www\./, '');
+  if ((window.__rbAdblockOff || []).includes(host)) return;
+
+  const BAD = [
+    'doubleclick.net', 'googlesyndication.com', 'googleadservices.com', 'adservice.google.com',
+    'googletagservices.com', 'google-analytics.com', 'adnxs.com', 'adsrvr.org',
+    'taboola.com', 'outbrain.com', 'criteo.com', 'criteo.net', 'pubmatic.com', 'rubiconproject.com', 'openx.net',
+    'casalemedia.com', 'moatads.com', 'amazon-adsystem.com', 'scorecardresearch.com', 'quantserve.com',
+    'adform.net', 'smartadserver.com', '33across.com', 'advertising.com', 'yieldmo.com', 'teads.tv', 'mgid.com',
+    'revcontent.com', 'zedo.com', 'popads.net', 'propellerads.com', 'adcolony.com', 'applovin.com', 'mopub.com',
+    'inmobi.com', 'bidswitch.net', 'lijit.com', 'sharethrough.com', 'triplelift.com', 'ads-twitter.com',
+    'bat.bing.com', 'clarity.ms', 'hotjar.com', 'mixpanel.com', 'segment.io', 'adroll.com', 'bluekai.com',
+    'demdex.net', 'everesttech.net', 'serving-sys.com', 'tapad.com', 'rlcdn.com', 'contextweb.com',
+    'an.yandex.ru', 'yabs.yandex.ru', 'awaps.yandex.net', 'adfox.yandex.ru', 'mc.yandex.ru', 'yandexadexchange.net',
+    'adfox.ru', 'adriver.ru', 'tns-counter.ru', 'ad.mail.ru', 'top-fwz1.mail.ru', 'mediametrics.ru',
+    'exoclick.com', 'juicyads.com', 'trafficjunky.net', 'adsterra.com', 'hilltopads.net', 'onclickads.net'
+  ];
+  const isBad = u => {
+    try {
+      const h = new URL(u, location.href).hostname;
+      return BAD.some(d => h === d || h.endsWith('.' + d));
+    } catch (e) { return false; }
+  };
+
+  // ---- counter, reported to the browser (shown on the extensions button) ----
+  let n = 0, timer = 0;
+  const hit = () => {
+    n++;
+    clearTimeout(timer);
+    timer = setTimeout(() => { try { window.ipc.postMessage('adb:' + n); } catch (e) {} }, 500);
+  };
+
+  // ---- 1. network calls made from scripts ----
+  if (window.fetch) {
+    const f = window.fetch;
+    window.fetch = function (input) {
+      const u = typeof input === 'string' ? input : (input && input.url);
+      if (u && isBad(u)) { hit(); return Promise.reject(new TypeError('blocked')); }
+      return f.apply(this, arguments);
+    };
+  }
+  const xo = XMLHttpRequest.prototype.open, xs = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (m, u) {
+    if (u && isBad(String(u))) { this.__rbBlocked = true; hit(); }
+    return xo.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function () {
+    if (this.__rbBlocked) { setTimeout(() => this.dispatchEvent(new Event('error')), 0); return; }
+    return xs.apply(this, arguments);
+  };
+  if (navigator.sendBeacon) {
+    const sb = navigator.sendBeacon.bind(navigator);
+    navigator.sendBeacon = (u, d) => { if (isBad(String(u))) { hit(); return false; } return sb(u, d); };
+  }
+
+  // ---- 2. scripts, frames and images created by the page ----
+  for (const C of [HTMLScriptElement, HTMLIFrameElement, HTMLImageElement]) {
+    const d = Object.getOwnPropertyDescriptor(C.prototype, 'src');
+    if (!d || !d.set) continue;
+    Object.defineProperty(C.prototype, 'src', {
+      configurable: true, enumerable: d.enumerable, get: d.get,
+      set(v) { if (isBad(String(v))) { hit(); return; } d.set.call(this, v); }
+    });
+  }
+  const sa = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function (k, v) {
+    if (k === 'src' && /^(SCRIPT|IFRAME|IMG)$/.test(this.tagName) && isBad(String(v))) { hit(); return; }
+    return sa.apply(this, arguments);
+  };
   new MutationObserver(list => {
-    for (const m of list) for (const n of m.addedNodes) {
-      if ((n.tagName === 'SCRIPT' || n.tagName === 'IFRAME') && bad.test(n.src || '')) n.remove();
+    for (const m of list) for (const node of m.addedNodes) {
+      if ((node.tagName === 'SCRIPT' || node.tagName === 'IFRAME' || node.tagName === 'IMG') && node.src && isBad(node.src)) {
+        node.remove(); hit();
+      }
     }
-  }).observe(document.documentElement, { childList: true, subtree: true });
+  }).observe(document, { childList: true, subtree: true });
+
+  // ---- 3. cosmetic filters ----
+  const css = [
+    'ins.adsbygoogle', '[id^="google_ads"]', '[id^="div-gpt-ad"]', '[data-ad-slot]', '[data-google-query-id]',
+    '[class*="adsbygoogle"]', 'iframe[src*="doubleclick"]', 'iframe[src*="googlesyndication"]', 'iframe[src*="adservice"]',
+    '.ad-banner', '.adsbox', '.ad-container', '.ad-slot', '.advertisement', '#ad-wrapper', '.sponsored-ad',
+    '[aria-label="Advertisement"]', '[aria-label="Реклама"]', '[id^="yandex_rtb"]', '[id^="adfox"]', '.adfox-banner'
+  ];
+  const addStyle = text => {
+    const st = document.createElement('style');
+    st.textContent = text;
+    const put = () => { const p = document.head || document.documentElement; if (p) { p.appendChild(st); return true; } return false; };
+    if (!put()) { const mo = new MutationObserver(() => { if (put()) mo.disconnect(); }); mo.observe(document, { childList: true }); }
+  };
+  addStyle(css.join(',') + '{display:none!important}');
+
+  // ---- 4. YouTube: skip video ads, hide ad slots ----
+  if (/(^|\.)youtube\.com$/.test(location.hostname)) {
+    addStyle('#player-ads,#masthead-ad,ytd-ad-slot-renderer,ytd-display-ad-renderer,ytd-promoted-sparkles-web-renderer,' +
+             'ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,.ytp-ad-overlay-container,.ytp-ad-text-overlay{display:none!important}');
+    setInterval(() => {
+      const p = document.querySelector('.html5-video-player.ad-showing');
+      if (!p) return;
+      const skip = p.querySelector('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button');
+      if (skip) skip.click();
+      const v = p.querySelector('video');
+      if (v && isFinite(v.duration) && v.duration > 0) {
+        v.muted = true; v.currentTime = v.duration;
+        if (!p.__rbCounted) { p.__rbCounted = true; hit(); }
+      }
+    }, 400);
+  }
 })();
 "##;
 
@@ -108,44 +263,27 @@ const READER_JS: &str = r##"
 })();
 "##;
 
-const SIDEBAR_HTML: &str = include_str!("../ui/sidebar.html");
-const TOOLBAR_HTML: &str = include_str!("../ui/toolbar.html");
-const PALETTE_HTML: &str = include_str!("../ui/palette.html");
-
-// Injected into every page: keyboard focus lives inside webviews,
-// so the window itself never sees these key presses.
-const HOTKEYS_JS: &str = r#"
-window.addEventListener('keydown', e => {
-  if (!e.ctrlKey || e.altKey) return;
-  const k = e.key.toLowerCase();
-  let a = null;
-  if (k === 't') a = e.shiftKey ? 'reopen' : 'new';
-  else if (k === 'tab') a = e.shiftKey ? 'prev' : 'next';
-  else if (k === 'f' && e.shiftKey) a = 'zen';
-  else if (k === 'e' && e.shiftKey) a = 'reader';
-  else a = { w: 'close', l: 'focus', r: 'reload', k: 'palette', d: 'bookmark', b: 'sidebar' }[k];
-  if (a) { e.preventDefault(); window.ipc.postMessage('hk:' + a); }
-}, true);
-"#;
-
 // (id, label) shown in the command palette
 const COMMANDS: &[(&str, &str)] = &[
     ("new", "Новая вкладка"),
     ("reopen", "Вернуть закрытую вкладку"),
     ("bookmark", "Добавить или убрать закладку"),
-    ("sidebar", "Свернуть или развернуть панель"),
+    ("settings", "Открыть настройки"),
     ("downloads", "Открыть папку загрузок"),
     ("checkupdate", "Проверить обновления"),
     ("homestart", "Домашняя страница: стартовая"),
-    ("home", "Сделать эту страницу домашней"),
+    ("homecurrent", "Сделать эту страницу домашней"),
     ("clearhistory", "Очистить историю"),
-    ("engine:duckduckgo", "Поисковик: DuckDuckGo"),
-    ("engine:google", "Поисковик: Google"),
-    ("engine:yandex", "Поисковик: Яндекс"),
-    ("engine:bing", "Поисковик: Bing"),
+    ("extensions", "Расширения"),
+    ("sleepnow", "Освободить память (усыпить вкладки)"),
+    ("find", "Найти на странице (Ctrl+F)"),
+    ("dlpanel", "Загрузки (Ctrl+J)"),
+    ("zoomreset", "Масштаб: сбросить (Ctrl+0)"),
     ("reader", "Режим чтения"),
     ("zen", "Режим фокуса (Ctrl+Shift+F)"),
     ("adblock", "Блокировка рекламы: вкл или выкл"),
+    ("engine:duckduckgo", "Поисковик: DuckDuckGo"),
+    ("engine:google", "Поисковик: Google"),
     ("theme:auto", "Тема: как в Windows"),
     ("theme:dark", "Тема: тёмная"),
     ("theme:light", "Тема: светлая"),
@@ -157,16 +295,27 @@ const COMMANDS: &[(&str, &str)] = &[
 ];
 
 enum UserEvent {
-    Sidebar(String),
-    Toolbar(String),
+    Chrome(String),
     Palette(String),
+    Settings(String),
     Key(String),
     Title(usize, String),
     Url(usize, String),
     Loading(usize, bool),
     Toast(String),
+    ToastExpire(u64),
     UpdateAvailable(String),
+    UpdateInfo(String),
     UpdateReady(String),
+    Sugg(String),
+    Downloads(String),
+    DlStart(String, String),
+    DlDone(String, Option<String>, bool),
+    Extensions(String),
+    AdCount(usize, u32),
+    Tick,
+    SleepVerdict(usize, bool),
+    MemInfo(String),
 }
 
 struct Tab {
@@ -176,6 +325,11 @@ struct Tab {
     title: String,
     url: String,
     loading: bool,
+    /// True while the page view is dropped to save memory; it is rebuilt when the tab is selected.
+    asleep: bool,
+    /// Ads blocked on the current page (reported by the page script).
+    blocked: u32,
+    last_active: Instant,
 }
 
 impl Tab {
@@ -184,6 +338,7 @@ impl Tab {
             let _ = v.set_visible(on);
         }
     }
+
     fn display_title(&self) -> String {
         if !self.title.is_empty() {
             self.title.clone()
@@ -225,8 +380,6 @@ fn urlenc(s: &str) -> String {
 fn search_url(engine: &str, q: &str) -> String {
     let base = match engine {
         "google" => "https://www.google.com/search?q=",
-        "yandex" => "https://yandex.ru/search/?text=",
-        "bing" => "https://www.bing.com/search?q=",
         _ => "https://duckduckgo.com/?q=",
     };
     format!("{base}{}", urlenc(q))
@@ -261,14 +414,31 @@ fn downloads_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
+fn hotkey_ok(k: &str) -> bool {
+    matches!(
+        k,
+        "new" | "close" | "focus" | "reload" | "next" | "prev" | "palette" | "bookmark" | "settings"
+            | "reopen" | "zen" | "reader" | "dlpanel" | "zoomin" | "zoomout" | "zoomreset"
+    )
+}
+
+fn cursor_for(dir: Option<ResizeDirection>) -> CursorIcon {
+    match dir {
+        Some(ResizeDirection::North) | Some(ResizeDirection::South) => CursorIcon::NsResize,
+        Some(ResizeDirection::East) | Some(ResizeDirection::West) => CursorIcon::EwResize,
+        Some(ResizeDirection::NorthWest) | Some(ResizeDirection::SouthEast) => CursorIcon::NwseResize,
+        Some(ResizeDirection::NorthEast) | Some(ResizeDirection::SouthWest) => CursorIcon::NeswResize,
+        None => CursorIcon::Default,
+    }
+}
+
 fn open_tab(
     window: &Window,
     proxy: &EventLoopProxy<UserEvent>,
     id: usize,
     url: &str,
     bounds: Rect,
-    adblock: bool,
-    start: &str,
+    preamble: &str,
 ) -> wry::Result<WebView> {
     let (p1, p2, p3, p4, p5, p6) = (
         proxy.clone(),
@@ -278,21 +448,20 @@ fn open_tab(
         proxy.clone(),
         proxy.clone(),
     );
-    let script = format!("window.__rbAdblock={adblock};\nwindow.__rbStart={start};\n{HOTKEYS_JS}\n{GESTURES_JS}\n{ADBLOCK_JS}");
+    let script = format!("{preamble}\n{HOTKEYS_JS}\n{GESTURES_JS}\n{ADBLOCK_JS}\n{FIND_JS}");
     let builder = WebViewBuilder::new()
         .with_bounds(bounds)
         .with_background_color(BG)
         .with_initialization_script(&script)
         // Web pages can call ipc too, so accept only a fixed set of hotkey actions.
         .with_ipc_handler(move |req| {
-            if let Some(k) = req.body().strip_prefix("hk:") {
-                if matches!(
-                    k,
-                    "new" | "close" | "focus" | "reload" | "next" | "prev" | "palette" | "bookmark"
-                        | "sidebar" | "reopen" | "zen" | "reader"
-                ) {
+            let body = req.body();
+            if let Some(k) = body.strip_prefix("hk:") {
+                if hotkey_ok(k) {
                     let _ = p1.send_event(UserEvent::Key(k.to_string()));
                 }
+            } else if let Some(n) = body.strip_prefix("adb:").and_then(|v| v.parse::<u32>().ok()) {
+                let _ = p1.send_event(UserEvent::AdCount(id, n.min(99_999)));
             }
         })
         .with_navigation_handler(move |u| {
@@ -308,27 +477,138 @@ fn open_tab(
         .with_on_page_load_handler(move |ev, _| {
             let _ = p4.send_event(UserEvent::Loading(id, matches!(ev, PageLoadEvent::Started)));
         })
-        .with_download_started_handler(move |_url, _path| {
-            let _ = p5.send_event(UserEvent::Toast("Скачивание началось".to_string()));
+        .with_download_started_handler(move |url, path| {
+            let _ = p5.send_event(UserEvent::DlStart(url, path.to_string_lossy().to_string()));
             true
         })
-        .with_download_completed_handler(move |_url, path, ok| {
-            let name = path
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-                .unwrap_or_default();
-            let msg = if ok {
-                format!("Скачано: {name}")
-            } else {
-                "Не удалось скачать файл".to_string()
-            };
-            let _ = p6.send_event(UserEvent::Toast(msg));
+        .with_download_completed_handler(move |url, path, ok| {
+            let _ = p6.send_event(UserEvent::DlDone(
+                url,
+                path.map(|p| p.to_string_lossy().to_string()),
+                ok,
+            ));
         });
     let builder = if url == START_URL {
-        builder.with_html(START_HTML)
+        builder.with_html(ui_html(START_HTML))
     } else {
         builder.with_url(url)
     };
     builder.build_as_child(window)
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len() * 4 / 3 + 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// @font-face rules with Inter embedded as data URLs (built once).
+fn font_css() -> &'static str {
+    static CSS: OnceLock<String> = OnceLock::new();
+    CSS.get_or_init(|| {
+        let mut css = String::new();
+        for (weight, data) in [(400, INTER_400), (500, INTER_500), (600, INTER_600)] {
+            css.push_str(&format!(
+                "@font-face{{font-family:'Inter';font-weight:{weight};font-display:block;\
+                 src:url(data:font/woff;base64,{}) format('woff');}}",
+                base64(data)
+            ));
+        }
+        css
+    })
+}
+
+/// Our own UI pages get the embedded font injected at the /*OXIDE_FONT*/ marker.
+fn ui_html(html: &str) -> String {
+    html.replace("/*OXIDE_FONT*/", font_css())
+}
+
+/// Approximate RAM used by Oxide and its WebView2 processes, in MB.
+fn memory_mb() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "$p = Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -eq {} -or ($_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -like '*oxide*') }}; \
+             [math]::Round((($p | Measure-Object WorkingSetSize -Sum).Sum) / 1MB)",
+            std::process::id()
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn host_of(url: &str) -> String {
+    url.split("://")
+        .nth(1)
+        .and_then(|r| r.split(['/', '?', '#']).next())
+        .map(|h| h.trim_start_matches("www.").to_string())
+        .unwrap_or_default()
+}
+
+fn reveal_in_folder(path: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{path}\""))
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
+fn open_path(path: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer")
+            .raw_arg(format!("\"{path}\""))
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
+/// True when the point lies on one of the connected monitors (guards against restoring off-screen).
+fn on_screen(el: &tao::event_loop::EventLoopWindowTarget<UserEvent>, x: f64, y: f64) -> bool {
+    el.available_monitors().any(|m| {
+        let p = m.position();
+        let sz = m.size();
+        let (px, py) = (p.x as f64, p.y as f64);
+        x + 80.0 >= px
+            && x + 80.0 <= px + sz.width as f64
+            && y >= py - 10.0
+            && y <= py + sz.height as f64 - 80.0
+    })
+}
+
+struct DlItem {
+    id: usize,
+    name: String,
+    path: String,
+    url: String,
+    done: bool,
+    ok: bool,
 }
 
 // ---------- app state ----------
@@ -336,59 +616,109 @@ fn open_tab(
 struct App {
     window: Window,
     proxy: EventLoopProxy<UserEvent>,
-    sidebar: WebView,
-    toolbar: WebView,
+    chrome: WebView,
     palette: Option<WebView>,
+    settings: Option<WebView>,
+    toast_view: RefCell<Option<WebView>>,
+    toast_gen: Cell<u64>,
+    settings_closed_at: Option<Instant>,
+    sugg: Option<WebView>,
+    sugg_items: Vec<Value>,
+    sugg_sel: usize,
+    sugg_query: String,
+    downloads: Option<WebView>,
+    downloads_closed_at: Option<Instant>,
+    dl_items: Vec<DlItem>,
+    dl_next: usize,
+    extensions: Option<WebView>,
+    extensions_closed_at: Option<Instant>,
+    adblock_off: Vec<String>,
+    sleep_minutes: u32,
+    pending_refresh: bool,
+    mem_text: String,
     tabs: Vec<Tab>,
     active: usize,
     next_id: usize,
     closed: Vec<String>,
-    sw: f64,
     accent: String,
     engine: String,
     home: String,
-    db: Db,
     theme: String,
     adblock: bool,
+    gestures: bool,
+    restore: bool,
+    autoupdate: bool,
     zen: bool,
     update_version: Option<String>,
+    update_status: String,
+    db: Db,
 }
 
 impl App {
+    // ----- geometry -----
+
     fn size(&self) -> (f64, f64) {
         let s = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
         (s.width, s.height)
     }
 
-    /// (sidebar width, toolbar height) currently taken by the browser chrome.
-    fn chrome(&self) -> (f64, f64) {
-        if self.zen {
-            (0.0, 0.0)
+    fn border(&self) -> f64 {
+        if self.window.is_maximized() {
+            0.0
         } else {
-            (self.sw, TOOLBAR_H)
+            BORDER
+        }
+    }
+
+    fn chrome_h(&self) -> f64 {
+        if self.zen {
+            0.0
+        } else {
+            CHROME_H
         }
     }
 
     fn content_rect(&self) -> Rect {
         let (w, h) = self.size();
-        let (sw, th) = self.chrome();
-        rect(sw, th, (w - sw).max(0.0), (h - th).max(0.0))
+        let (b, ch) = (self.border(), self.chrome_h());
+        rect(b, b + ch, (w - 2.0 * b).max(0.0), (h - 2.0 * b - ch).max(0.0))
     }
 
     fn palette_rect(&self) -> Rect {
         let (w, h) = self.size();
-        let (sw, th) = self.chrome();
-        let rest = (w - sw).max(0.0);
-        let pw = PALETTE_W.min(rest - 40.0).max(300.0);
-        let ph = PALETTE_H.min(h - th - 60.0).max(200.0);
-        rect(sw + (rest - pw) / 2.0, th + 36.0, pw, ph)
+        let (b, ch) = (self.border(), self.chrome_h());
+        let pw = PALETTE_W.min(w - 40.0).max(300.0);
+        let ph = PALETTE_H.min(h - b - ch - 60.0).max(200.0);
+        rect((w - pw) / 2.0, b + ch + 36.0, pw, ph)
+    }
+
+    fn settings_rect(&self) -> Rect {
+        let (w, h) = self.size();
+        let (b, ch) = (self.border(), self.chrome_h());
+        let sw = SETTINGS_W.min(w - 20.0).max(300.0);
+        let sh = (h - b - ch - 20.0).min(640.0).max(240.0);
+        rect(w - b - sw - 10.0, b + ch + 4.0, sw, sh)
+    }
+
+    fn toast_rect(&self) -> Rect {
+        let (w, h) = self.size();
+        let b = self.border();
+        let tw = 340.0_f64.min(w - 40.0).max(200.0);
+        rect((w - tw) / 2.0, h - b - 76.0, tw, 44.0)
+    }
+
+    fn downloads_rect(&self) -> Rect {
+        let (w, h) = self.size();
+        let (b, ch) = (self.border(), self.chrome_h());
+        let pw = 380.0_f64.min(w - 20.0).max(300.0);
+        let ph = (h - b - ch - 20.0).min(460.0).max(200.0);
+        rect(w - b - pw - 10.0, b + ch + 4.0, pw, ph)
     }
 
     fn relayout(&self) {
-        let (w, h) = self.size();
-        let rest = (w - self.sw).max(0.0);
-        let _ = self.sidebar.set_bounds(rect(0.0, 0.0, self.sw, h));
-        let _ = self.toolbar.set_bounds(rect(self.sw, 0.0, rest, TOOLBAR_H));
+        let (w, _) = self.size();
+        let b = self.border();
+        let _ = self.chrome.set_bounds(rect(b, b, (w - 2.0 * b).max(0.0), CHROME_H));
         let c = self.content_rect();
         for t in &self.tabs {
             if let Some(v) = &t.view {
@@ -397,6 +727,43 @@ impl App {
         }
         if let Some(p) = &self.palette {
             let _ = p.set_bounds(self.palette_rect());
+        }
+        if let Some(p) = &self.settings {
+            let _ = p.set_bounds(self.settings_rect());
+        }
+        if let Some(p) = &self.downloads {
+            let _ = p.set_bounds(self.downloads_rect());
+        }
+        if let Some(p) = &self.extensions {
+            let _ = p.set_bounds(self.extensions_rect());
+        }
+        if let Some(p) = self.toast_view.borrow().as_ref() {
+            let _ = p.set_bounds(self.toast_rect());
+        }
+        let _ = self
+            .chrome
+            .evaluate_script(&format!("setMaximized({})", self.window.is_maximized()));
+    }
+
+    /// Which window edge (if any) the cursor is over; the frame around the content is the grab zone.
+    fn edge_at(&self, p: PhysicalPosition<f64>) -> Option<ResizeDirection> {
+        if self.window.is_maximized() {
+            return None;
+        }
+        let s = self.window.inner_size();
+        let m = (BORDER * self.window.scale_factor()).max(4.0) + 2.0;
+        let (w, h) = (s.width as f64, s.height as f64);
+        let (left, right, top, bottom) = (p.x < m, p.x >= w - m, p.y < m, p.y >= h - m);
+        match (left, right, top, bottom) {
+            (true, _, true, _) => Some(ResizeDirection::NorthWest),
+            (_, true, true, _) => Some(ResizeDirection::NorthEast),
+            (true, _, _, true) => Some(ResizeDirection::SouthWest),
+            (_, true, _, true) => Some(ResizeDirection::SouthEast),
+            (true, _, _, _) => Some(ResizeDirection::West),
+            (_, true, _, _) => Some(ResizeDirection::East),
+            (_, _, true, _) => Some(ResizeDirection::North),
+            (_, _, _, true) => Some(ResizeDirection::South),
+            _ => None,
         }
     }
 
@@ -434,12 +801,22 @@ impl App {
         } else {
             "null".to_string()
         };
-        if let Ok(v) = open_tab(&self.window, &self.proxy, id, &url, bounds, self.adblock, &start) {
+        let preamble = format!(
+            "window.__rbAdblock={};window.__rbAdblockOff={};window.__rbGestures={};window.__rbStart={};",
+            self.adblock,
+            json!(self.adblock_off),
+            self.gestures,
+            start
+        );
+        if let Ok(v) = open_tab(&self.window, &self.proxy, id, &url, bounds, &preamble) {
             self.tabs[i].view = Some(v);
+            self.tabs[i].asleep = false;
+            self.tabs[i].last_active = Instant::now();
         }
     }
 
     fn new_tab(&mut self, url: &str) {
+        self.touch_active();
         let id = self.next_id;
         self.next_id += 1;
         self.tabs.push(Tab {
@@ -448,6 +825,9 @@ impl App {
             title: String::new(),
             url: url.to_string(),
             loading: false,
+            asleep: false,
+            blocked: 0,
+            last_active: Instant::now(),
         });
         self.active = id;
         self.ensure_view(id);
@@ -476,6 +856,7 @@ impl App {
 
     fn select(&mut self, id: usize) {
         if self.tab_index(id).is_some() {
+            self.touch_active();
             self.active = id;
             self.ensure_view(id);
             self.show_active();
@@ -517,40 +898,52 @@ impl App {
         let list: Vec<Value> = self
             .tabs
             .iter()
-            .map(|t| {
-                let title = t.display_title();
-                json!({ "id": t.id, "title": title, "url": t.url, "loading": t.loading })
-            })
+            .map(|t| json!({ "id": t.id, "title": t.display_title(), "url": t.url, "loading": t.loading, "asleep": t.asleep }))
             .collect();
         let _ = self
-            .sidebar
+            .chrome
             .evaluate_script(&format!("setTabs({}, {})", json!(list), self.active));
         if let Some(t) = self.active_tab() {
-            let _ = self.toolbar.evaluate_script(&format!("setUrl({})", json!(if t.url == START_URL { "" } else { t.url.as_str() })));
-            let _ = self.toolbar.evaluate_script(&format!("setLoading({})", t.loading));
+            let shown = if t.url == START_URL { "" } else { t.url.as_str() };
+            let _ = self.chrome.evaluate_script(&format!("setUrl({})", json!(shown)));
+            let _ = self.chrome.evaluate_script(&format!("setLoading({})", t.loading));
             let _ = self
-                .toolbar
+                .chrome
                 .evaluate_script(&format!("setStarred({})", self.db.is_bookmarked(&t.url)));
+            let _ = self.chrome.evaluate_script(&format!("setBlocked({})", t.blocked));
+        }
+        let _ = self
+            .chrome
+            .evaluate_script(&format!("setUpdate({})", self.update_version.is_some()));
+        let _ = self
+            .chrome
+            .evaluate_script(&format!("setDownloads({}, {})", self.dl_items.len(), self.dl_active()));
+    }
+
+    fn eval_all_ui(&self, js: &str) {
+        let _ = self.chrome.evaluate_script(js);
+        if let Some(p) = &self.palette {
+            let _ = p.evaluate_script(js);
+        }
+        if let Some(p) = &self.settings {
+            let _ = p.evaluate_script(js);
+        }
+        if let Some(p) = &self.downloads {
+            let _ = p.evaluate_script(js);
+        }
+        if let Some(p) = &self.extensions {
+            let _ = p.evaluate_script(js);
         }
     }
 
     fn apply_accent(&self) {
-        let Some(hex) = accent_hex(&self.accent) else { return };
-        let js = format!("setAccent('{hex}')");
-        let _ = self.sidebar.evaluate_script(&js);
-        let _ = self.toolbar.evaluate_script(&js);
-        if let Some(p) = &self.palette {
-            let _ = p.evaluate_script(&js);
+        if let Some(hex) = accent_hex(&self.accent) {
+            self.eval_all_ui(&format!("setAccent('{hex}')"));
         }
     }
 
     fn apply_theme(&self) {
-        let js = format!("setTheme('{}')", self.theme);
-        let _ = self.sidebar.evaluate_script(&js);
-        let _ = self.toolbar.evaluate_script(&js);
-        if let Some(p) = &self.palette {
-            let _ = p.evaluate_script(&js);
-        }
+        self.eval_all_ui(&format!("setTheme('{}')", self.theme));
     }
 
     fn apply_look(&self) {
@@ -558,20 +951,46 @@ impl App {
         self.apply_theme();
     }
 
-    fn apply_compact(&self) {
-        let _ = self
-            .sidebar
-            .evaluate_script(&format!("setCompact({})", self.sw < SIDEBAR_FULL));
-    }
-
-    fn toast(&self, msg: &str) {
-        let _ = self.sidebar.evaluate_script(&format!("toast({})", json!(msg)));
-    }
-
     fn save_session(&self) {
         let urls: Vec<String> = self.tabs.iter().map(|t| t.url.clone()).collect();
         let idx = self.tab_index(self.active).unwrap_or(0);
         self.db.save_session(&urls, idx);
+    }
+
+    // ----- toast -----
+
+    fn toast(&self, msg: &str) {
+        let gen = self.toast_gen.get() + 1;
+        self.toast_gen.set(gen);
+
+        let exists = self.toast_view.borrow().is_some();
+        if exists {
+            if let Some(v) = self.toast_view.borrow().as_ref() {
+                let _ = v.evaluate_script(&format!("show({})", json!(msg)));
+            }
+        } else {
+            let look = json!({
+                "msg": msg,
+                "theme": self.theme,
+                "accent": accent_hex(&self.accent).unwrap_or("#8b7cf6"),
+            });
+            // Created on demand so it is always on top of the page views.
+            let view = WebViewBuilder::new()
+                .with_bounds(self.toast_rect())
+                .with_background_color(BG)
+                .with_focused(false)
+                .with_initialization_script(&format!("window.__look={look};"))
+                .with_html(ui_html(TOAST_HTML))
+                .build_as_child(&self.window)
+                .ok();
+            *self.toast_view.borrow_mut() = view;
+        }
+
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2600));
+            let _ = p.send_event(UserEvent::ToastExpire(gen));
+        });
     }
 
     // ----- bookmarks -----
@@ -581,9 +1000,8 @@ impl App {
         if !t.url.starts_with("http") {
             return;
         }
-        let title = t.display_title();
-        let on = self.db.toggle_bookmark(&t.url, &title);
-        let _ = self.toolbar.evaluate_script(&format!("setStarred({on})"));
+        let on = self.db.toggle_bookmark(&t.url, &t.display_title());
+        let _ = self.chrome.evaluate_script(&format!("setStarred({on})"));
         self.toast(if on { "Закладка добавлена" } else { "Закладка удалена" });
     }
 
@@ -593,13 +1011,17 @@ impl App {
         if self.palette.is_some() {
             return;
         }
+        self.hide_settings();
+        self.hide_downloads();
+        self.hide_extensions();
+        self.hide_sugg();
         let p = self.proxy.clone();
         let bounds = self.palette_rect();
         // Created on demand so it is always on top of the page views.
         self.palette = WebViewBuilder::new()
             .with_bounds(bounds)
             .with_background_color(BG)
-            .with_html(PALETTE_HTML)
+            .with_html(ui_html(PALETTE_HTML))
             .with_ipc_handler(move |req| {
                 let _ = p.send_event(UserEvent::Palette(req.body().to_string()));
             })
@@ -688,6 +1110,534 @@ impl App {
         self.save_session();
     }
 
+    // ----- settings panel -----
+
+    fn settings_state(&self) -> Value {
+        let home_start = self.home == START_URL;
+        let home_url = if home_start { "" } else { self.home.as_str() };
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "theme": self.theme,
+            "accent": self.accent,
+            "engine": self.engine,
+            "homeStart": home_start,
+            "homeUrl": home_url,
+            "restore": self.restore,
+            "adblock": self.adblock,
+            "gestures": self.gestures,
+            "autoupdate": self.autoupdate,
+            "sleep": self.sleep_minutes,
+            "mem": self.mem_text,
+            "update": self.update_version,
+            "status": self.update_status,
+        })
+    }
+
+    fn push_settings(&self) {
+        if let Some(p) = &self.settings {
+            let _ = p.evaluate_script(&format!("setState({})", self.settings_state()));
+        }
+    }
+
+    fn toggle_settings(&mut self) {
+        if self.settings.is_some() {
+            self.hide_settings();
+            return;
+        }
+        // A click on the gear first blurs (and closes) the panel: do not reopen it right away.
+        if let Some(t) = self.settings_closed_at {
+            if t.elapsed() < Duration::from_millis(300) {
+                return;
+            }
+        }
+        self.hide_palette();
+        self.hide_downloads();
+        self.hide_extensions();
+        self.hide_sugg();
+        let p = self.proxy.clone();
+        let bounds = self.settings_rect();
+        self.settings = WebViewBuilder::new()
+            .with_bounds(bounds)
+            .with_background_color(BG)
+            .with_html(ui_html(SETTINGS_HTML))
+            .with_ipc_handler(move |req| {
+                let _ = p.send_event(UserEvent::Settings(req.body().to_string()));
+            })
+            .build_as_child(&self.window)
+            .ok();
+    }
+
+    fn hide_settings(&mut self) {
+        if self.settings.take().is_some() {
+            self.settings_closed_at = Some(Instant::now());
+            self.apply_pending();
+            if let Some(v) = self.active_tab().and_then(|t| t.view.as_ref()) {
+                let _ = v.focus();
+            }
+        }
+    }
+
+    fn set_setting(&mut self, key: &str, value: &str) {
+        let on = value == "on";
+        match key {
+            "theme" if matches!(value, "auto" | "dark" | "light") => {
+                self.theme = value.to_string();
+                self.db.set("theme", value);
+                self.apply_theme();
+            }
+            "accent" if accent_hex(value).is_some() => {
+                self.accent = value.to_string();
+                self.db.set("accent", value);
+                self.apply_accent();
+            }
+            "engine" if matches!(value, "duckduckgo" | "google") => {
+                self.engine = value.to_string();
+                self.db.set("engine", value);
+            }
+            "home" => {
+                let home = if value == "start" || value.trim().is_empty() {
+                    START_URL.to_string()
+                } else {
+                    normalize(value, &self.engine)
+                };
+                self.db.set("home", &home);
+                self.home = home;
+            }
+            "restore" => {
+                self.restore = on;
+                self.db.set("restore", value);
+            }
+            "adblock" => {
+                self.adblock = on;
+                self.db.set("adblock", value);
+                self.pending_refresh = true;
+            }
+            "gestures" => {
+                self.gestures = on;
+                self.db.set("gestures", value);
+                self.pending_refresh = true;
+            }
+            "sleep" if matches!(value, "0" | "5" | "15" | "30") => {
+                self.sleep_minutes = value.parse().unwrap_or(15);
+                self.db.set("sleep", value);
+            }
+            "autoupdate" => {
+                self.autoupdate = on;
+                self.db.set("autoupdate", value);
+            }
+            _ => {}
+        }
+        self.push_settings();
+    }
+
+    // ----- address bar suggestions -----
+
+    fn handle_sug(&mut self, rest: &str) {
+        if let Some(js) = rest.strip_prefix("q:") {
+            let v: Value = serde_json::from_str(js).unwrap_or(Value::Null);
+            let q = v["q"].as_str().unwrap_or("").to_string();
+            if q.trim().is_empty() {
+                self.hide_sugg();
+                return;
+            }
+            let x = v["x"].as_f64().unwrap_or(0.0);
+            let y = v["y"].as_f64().unwrap_or(0.0);
+            let w = v["w"].as_f64().unwrap_or(400.0);
+            self.show_sugg(&q, x, y, w);
+        } else if rest == "down" {
+            self.sugg_move(1);
+        } else if rest == "up" {
+            self.sugg_move(-1);
+        } else if rest == "close" {
+            self.hide_sugg();
+        } else if let Some(text) = rest.strip_prefix("enter:") {
+            let text = text.to_string();
+            if self.sugg.is_some() && !self.sugg_items.is_empty() {
+                let i = self.sugg_sel;
+                self.sugg_pick(i, Some(text.as_str()));
+            } else {
+                self.hide_sugg();
+                self.navigate(&text);
+            }
+        }
+    }
+
+    fn show_sugg(&mut self, q: &str, x: f64, y: f64, w: f64) {
+        let mut items: Vec<Value> = vec![json!({ "kind": "go", "title": q, "sub": "", "url": "" })];
+        let mut seen: Vec<String> = Vec::new();
+        for r in self.db.search(q.trim(), 5) {
+            let url = r["url"].as_str().unwrap_or("").to_string();
+            if url.is_empty() || seen.contains(&url) {
+                continue;
+            }
+            seen.push(url);
+            items.push(r);
+            if items.len() >= 7 {
+                break;
+            }
+        }
+        self.sugg_items = items;
+        self.sugg_sel = 0;
+        self.sugg_query = q.to_string();
+
+        let b = self.border();
+        let h = 12.0 + 44.0 * self.sugg_items.len() as f64;
+        let bounds = rect(b + x, b + y + 4.0, w.max(240.0), h);
+        if let Some(v) = &self.sugg {
+            let _ = v.set_bounds(bounds);
+            self.push_sugg();
+        } else {
+            let p = self.proxy.clone();
+            let look = json!({
+                "theme": self.theme,
+                "accent": accent_hex(&self.accent).unwrap_or("#8b7cf6"),
+            });
+            // Created on demand (always on top) and never takes focus from the address bar.
+            self.sugg = WebViewBuilder::new()
+                .with_bounds(bounds)
+                .with_background_color(BG)
+                .with_focused(false)
+                .with_initialization_script(&format!("window.__look={look};"))
+                .with_html(ui_html(SUGGEST_HTML))
+                .with_ipc_handler(move |req| {
+                    let _ = p.send_event(UserEvent::Sugg(req.body().to_string()));
+                })
+                .build_as_child(&self.window)
+                .ok();
+        }
+    }
+
+    fn push_sugg(&self) {
+        if let Some(v) = &self.sugg {
+            let _ = v.evaluate_script(&format!(
+                "setItems({}, {}, {})",
+                json!(self.sugg_items),
+                self.sugg_sel,
+                json!(self.sugg_query)
+            ));
+        }
+    }
+
+    fn sugg_move(&mut self, delta: i32) {
+        let n = self.sugg_items.len();
+        if n == 0 || self.sugg.is_none() {
+            return;
+        }
+        self.sugg_sel = (self.sugg_sel as i32 + delta).clamp(0, n as i32 - 1) as usize;
+        if let Some(v) = &self.sugg {
+            let _ = v.evaluate_script(&format!("setSel({})", self.sugg_sel));
+        }
+    }
+
+    fn sugg_pick(&mut self, i: usize, typed: Option<&str>) {
+        let item = self.sugg_items.get(i).cloned();
+        let q = typed.map(|t| t.to_string()).unwrap_or_else(|| self.sugg_query.clone());
+        self.hide_sugg();
+        let _ = self.chrome.evaluate_script("document.getElementById('url').blur()");
+        if let Some(it) = item {
+            if it["kind"] == "go" {
+                self.navigate(&q);
+            } else if let Some(u) = it["url"].as_str() {
+                let u = u.to_string();
+                self.navigate_url(&u);
+            }
+        }
+    }
+
+    fn hide_sugg(&mut self) {
+        self.sugg = None;
+        self.sugg_items.clear();
+    }
+
+    // ----- downloads -----
+
+    fn dl_active(&self) -> usize {
+        self.dl_items.iter().filter(|d| !d.done).count()
+    }
+
+    fn push_downloads(&self) {
+        let items: Vec<Value> = self
+            .dl_items
+            .iter()
+            .rev()
+            .map(|d| json!({ "id": d.id, "name": d.name, "path": d.path, "done": d.done, "ok": d.ok }))
+            .collect();
+        if let Some(p) = &self.downloads {
+            let _ = p.evaluate_script(&format!("setState({})", json!(items)));
+        }
+        let _ = self
+            .chrome
+            .evaluate_script(&format!("setDownloads({}, {})", self.dl_items.len(), self.dl_active()));
+    }
+
+    fn toggle_downloads(&mut self) {
+        if self.downloads.is_some() {
+            self.hide_downloads();
+            return;
+        }
+        if let Some(t) = self.downloads_closed_at {
+            if t.elapsed() < Duration::from_millis(300) {
+                return;
+            }
+        }
+        self.hide_palette();
+        self.hide_settings();
+        self.hide_extensions();
+        self.hide_sugg();
+        let p = self.proxy.clone();
+        let bounds = self.downloads_rect();
+        self.downloads = WebViewBuilder::new()
+            .with_bounds(bounds)
+            .with_background_color(BG)
+            .with_html(ui_html(DOWNLOADS_HTML))
+            .with_ipc_handler(move |req| {
+                let _ = p.send_event(UserEvent::Downloads(req.body().to_string()));
+            })
+            .build_as_child(&self.window)
+            .ok();
+    }
+
+    fn hide_downloads(&mut self) {
+        if self.downloads.take().is_some() {
+            self.downloads_closed_at = Some(Instant::now());
+            if let Some(v) = self.active_tab().and_then(|t| t.view.as_ref()) {
+                let _ = v.focus();
+            }
+        }
+    }
+
+    fn dl_action(&mut self, msg: &str) {
+        if msg == "close" {
+            self.hide_downloads();
+        } else if msg == "ready" {
+            self.apply_look();
+            self.push_downloads();
+        } else if msg == "clear" {
+            self.dl_items.retain(|d| !d.done);
+            self.push_downloads();
+        } else if msg == "folder" {
+            self.run_command("downloads");
+        } else if let Some(id) = msg.strip_prefix("open:").and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(d) = self.dl_items.iter().find(|d| d.id == id && d.done && d.ok) {
+                open_path(&d.path);
+            }
+        } else if let Some(id) = msg.strip_prefix("show:").and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(d) = self.dl_items.iter().find(|d| d.id == id && d.done && d.ok) {
+                reveal_in_folder(&d.path);
+            }
+        }
+    }
+
+    // ----- zoom (remembered per site) -----
+
+    fn zoom_for(&self, url: &str) -> f64 {
+        let host = host_of(url);
+        if host.is_empty() {
+            return 1.0;
+        }
+        self.db
+            .get(&format!("zoom:{host}"))
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(1.0)
+    }
+
+    fn apply_zoom(&self, id: usize) {
+        if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+            if let Some(v) = &t.view {
+                let _ = v.zoom(self.zoom_for(&t.url));
+            }
+        }
+    }
+
+    /// dir: 1 = zoom in, -1 = zoom out, 0 = reset.
+    fn zoom_step(&self, dir: i32) {
+        let Some(t) = self.active_tab() else { return };
+        let url = t.url.clone();
+        let cur = self.zoom_for(&url);
+        let new = if dir == 0 {
+            1.0
+        } else {
+            let i = ZOOM_STEPS.iter().position(|z| (z - cur).abs() < 0.01).unwrap_or(4) as i32;
+            ZOOM_STEPS[(i + dir).clamp(0, ZOOM_STEPS.len() as i32 - 1) as usize]
+        };
+        let host = host_of(&url);
+        if !host.is_empty() {
+            self.db.set(&format!("zoom:{host}"), &new.to_string());
+        }
+        if let Some(v) = self.active_tab().and_then(|t| t.view.as_ref()) {
+            let _ = v.zoom(new);
+        }
+        self.toast(&format!("Масштаб {}%", (new * 100.0).round() as i32));
+    }
+
+    // ----- window state -----
+
+    fn save_window(&self) {
+        let maxed = self.window.is_maximized();
+        self.db.set("win_max", if maxed { "on" } else { "off" });
+        if !maxed {
+            if let Ok(pos) = self.window.outer_position() {
+                let s = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
+                self.db.set(
+                    "win",
+                    &format!("{},{},{},{}", pos.x, pos.y, s.width.round(), s.height.round()),
+                );
+            }
+        }
+    }
+
+    // ----- tabs: sleeping, refreshing -----
+
+    fn touch_active(&mut self) {
+        if let Some(i) = self.tab_index(self.active) {
+            self.tabs[i].last_active = Instant::now();
+        }
+    }
+
+    /// Drops every page view and rebuilds the active one (applies ad blocker and gesture changes).
+    /// Other tabs are rebuilt lazily when selected.
+    fn refresh_tabs(&mut self) {
+        let a = self.active;
+        for t in &mut self.tabs {
+            t.view = None;
+            t.asleep = t.id != a;
+        }
+        self.ensure_view(a);
+        self.show_active();
+        self.sync();
+    }
+
+    fn apply_pending(&mut self) {
+        if self.pending_refresh && self.settings.is_none() && self.extensions.is_none() {
+            self.pending_refresh = false;
+            self.refresh_tabs();
+        }
+    }
+
+    fn sleep_now(&mut self) {
+        let a = self.active;
+        for t in &mut self.tabs {
+            if t.id != a && t.view.is_some() {
+                t.view = None;
+                t.asleep = true;
+            }
+        }
+        self.sync();
+        self.toast("Неактивные вкладки усыплены");
+    }
+
+    /// Called once a minute: asks long-idle tabs whether they may sleep.
+    fn tick(&mut self) {
+        let now = Instant::now();
+        self.touch_active();
+        if self.sleep_minutes == 0 {
+            return;
+        }
+        let limit = Duration::from_secs(self.sleep_minutes as u64 * 60);
+        for t in &self.tabs {
+            if t.id == self.active || t.loading || now.duration_since(t.last_active) < limit {
+                continue;
+            }
+            if let Some(v) = &t.view {
+                let p = self.proxy.clone();
+                let id = t.id;
+                let _ = v.evaluate_script_with_callback(SLEEP_CHECK_JS, move |res| {
+                    let _ = p.send_event(UserEvent::SleepVerdict(id, res.contains("true")));
+                });
+            }
+        }
+    }
+
+    // ----- extensions panel -----
+
+    fn extensions_rect(&self) -> Rect {
+        let (w, h) = self.size();
+        let (b, ch) = (self.border(), self.chrome_h());
+        let pw = 340.0_f64.min(w - 20.0).max(280.0);
+        let ph = (h - b - ch - 20.0).min(250.0).max(180.0);
+        rect(w - b - pw - 10.0, b + ch + 4.0, pw, ph)
+    }
+
+    fn ext_state(&self) -> Value {
+        let (host, blocked, http) = match self.active_tab() {
+            Some(t) => (host_of(&t.url), t.blocked, t.url.starts_with("http")),
+            None => (String::new(), 0, false),
+        };
+        json!({
+            "enabled": self.adblock,
+            "host": host,
+            "siteEnabled": !self.adblock_off.contains(&host),
+            "blocked": blocked,
+            "canSite": http && !host.is_empty(),
+        })
+    }
+
+    fn push_extensions(&self) {
+        if let Some(p) = &self.extensions {
+            let _ = p.evaluate_script(&format!("setState({})", self.ext_state()));
+        }
+    }
+
+    fn toggle_extensions(&mut self) {
+        if self.extensions.is_some() {
+            self.hide_extensions();
+            return;
+        }
+        if let Some(t) = self.extensions_closed_at {
+            if t.elapsed() < Duration::from_millis(300) {
+                return;
+            }
+        }
+        self.hide_palette();
+        self.hide_settings();
+        self.hide_downloads();
+        self.hide_sugg();
+        let p = self.proxy.clone();
+        let bounds = self.extensions_rect();
+        self.extensions = WebViewBuilder::new()
+            .with_bounds(bounds)
+            .with_background_color(BG)
+            .with_html(ui_html(EXT_HTML))
+            .with_ipc_handler(move |req| {
+                let _ = p.send_event(UserEvent::Extensions(req.body().to_string()));
+            })
+            .build_as_child(&self.window)
+            .ok();
+    }
+
+    fn hide_extensions(&mut self) {
+        if self.extensions.take().is_some() {
+            self.extensions_closed_at = Some(Instant::now());
+            self.apply_pending();
+            if let Some(v) = self.active_tab().and_then(|t| t.view.as_ref()) {
+                let _ = v.focus();
+            }
+        }
+    }
+
+    fn ext_action(&mut self, msg: &str) {
+        if msg == "close" {
+            self.hide_extensions();
+        } else if msg == "ready" {
+            self.apply_look();
+            self.push_extensions();
+        } else if let Some(v) = msg.strip_prefix("set:adblock=") {
+            self.set_setting("adblock", v);
+            self.push_extensions();
+        } else if let Some(v) = msg.strip_prefix("set:site=") {
+            let host = self.active_tab().map(|t| host_of(&t.url)).unwrap_or_default();
+            if !host.is_empty() {
+                self.adblock_off.retain(|h| h != &host);
+                if v != "on" {
+                    self.adblock_off.push(host);
+                }
+                self.db.set("adblock_off", &self.adblock_off.join(","));
+                self.pending_refresh = true;
+            }
+            self.push_extensions();
+        }
+    }
+
     // ----- commands -----
 
     fn run_command(&mut self, cmd: &str) {
@@ -702,15 +1652,11 @@ impl App {
                 }
             }
             "bookmark" => self.toggle_bookmark(),
-            "sidebar" => {
-                self.sw = if self.sw >= SIDEBAR_FULL { SIDEBAR_COMPACT } else { SIDEBAR_FULL };
-                self.relayout();
-                self.apply_compact();
-            }
+            "settings" => self.toggle_settings(),
             "downloads" => {
                 let _ = std::process::Command::new("explorer").arg(downloads_dir()).spawn();
             }
-            "home" => {
+            "homecurrent" => {
                 if let Some(t) = self.active_tab() {
                     if t.url.starts_with("http") {
                         let u = t.url.clone();
@@ -719,50 +1665,6 @@ impl App {
                         self.toast("Домашняя страница сохранена");
                     }
                 }
-            }
-            "checkupdate" => {
-                self.toast("Проверяю обновления…");
-                let p = self.proxy.clone();
-                std::thread::spawn(move || match updater::latest_version() {
-                    Some(v) => {
-                        let _ = p.send_event(UserEvent::UpdateAvailable(v));
-                    }
-                    None => {
-                        let _ = p.send_event(UserEvent::Toast(updater::no_update_message()));
-                    }
-                });
-            }
-            "update" => {
-                self.toast("Скачиваю обновление…");
-                let p = self.proxy.clone();
-                std::thread::spawn(move || match updater::apply() {
-                    Ok(v) => {
-                        let _ = p.send_event(UserEvent::UpdateReady(v));
-                    }
-                    Err(e) => {
-                        let _ = p.send_event(UserEvent::Toast(format!("Не удалось обновить: {e}")));
-                    }
-                });
-            }
-            "reader" => {
-                if let Some(t) = self.active_tab() {
-                    t.eval(READER_JS);
-                }
-            }
-            "zen" => {
-                self.zen = !self.zen;
-                let _ = self.sidebar.set_visible(!self.zen);
-                let _ = self.toolbar.set_visible(!self.zen);
-                self.relayout();
-            }
-            "adblock" => {
-                self.adblock = !self.adblock;
-                self.db.set("adblock", if self.adblock { "on" } else { "off" });
-                self.toast(if self.adblock {
-                    "Блокировка включена в новых вкладках"
-                } else {
-                    "Блокировка выключена в новых вкладках"
-                });
             }
             "homestart" => {
                 self.home = START_URL.to_string();
@@ -773,78 +1675,150 @@ impl App {
                 self.db.clear_history();
                 self.toast("История очищена");
             }
+            "checkupdate" => {
+                self.update_status = "Проверяю…".to_string();
+                let p = self.proxy.clone();
+                std::thread::spawn(move || match updater::latest_version() {
+                    Some(v) => {
+                        let _ = p.send_event(UserEvent::UpdateAvailable(v));
+                    }
+                    None => {
+                        let _ = p.send_event(UserEvent::UpdateInfo(updater::no_update_message()));
+                    }
+                });
+            }
+            "update" => {
+                self.update_status = "Скачиваю обновление…".to_string();
+                let p = self.proxy.clone();
+                std::thread::spawn(move || match updater::apply() {
+                    Ok(v) => {
+                        let _ = p.send_event(UserEvent::UpdateReady(v));
+                    }
+                    Err(e) => {
+                        let _ = p.send_event(UserEvent::UpdateInfo(format!("Не удалось обновить: {e}")));
+                    }
+                });
+            }
+            "extensions" => self.toggle_extensions(),
+            "sleepnow" => self.sleep_now(),
+            "mem" => {
+                let p = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let text = match memory_mb() {
+                        Some(mb) => format!("{mb} МБ"),
+                        None => "н/д".to_string(),
+                    };
+                    let _ = p.send_event(UserEvent::MemInfo(text));
+                });
+            }
+            "find" => {
+                if let Some(t) = self.active_tab() {
+                    t.eval("window.__rbFind && window.__rbFind()");
+                }
+            }
+            "dlpanel" => self.toggle_downloads(),
+            "zoomin" => self.zoom_step(1),
+            "zoomout" => self.zoom_step(-1),
+            "zoomreset" => self.zoom_step(0),
+            "reader" => {
+                if let Some(t) = self.active_tab() {
+                    t.eval(READER_JS);
+                }
+            }
+            "zen" => {
+                self.zen = !self.zen;
+                let _ = self.chrome.set_visible(!self.zen);
+                self.relayout();
+            }
+            "adblock" => {
+                let next = if self.adblock { "off" } else { "on" };
+                self.set_setting("adblock", next);
+                self.toast(if self.adblock {
+                    "Блокировщик рекламы включён"
+                } else {
+                    "Блокировщик рекламы выключен"
+                });
+            }
             other => {
-                if let Some(e) = other.strip_prefix("engine:") {
-                    self.engine = e.to_string();
-                    self.db.set("engine", e);
+                if let Some(v) = other.strip_prefix("engine:") {
+                    self.set_setting("engine", v);
                     self.toast("Поисковик изменён");
-                } else if let Some(t) = other.strip_prefix("theme:") {
-                    if matches!(t, "auto" | "dark" | "light") {
-                        self.theme = t.to_string();
-                        self.db.set("theme", t);
-                        self.apply_theme();
-                    }
-                } else if let Some(a) = other.strip_prefix("accent:") {
-                    if accent_hex(a).is_some() {
-                        self.accent = a.to_string();
-                        self.db.set("accent", a);
-                        self.apply_accent();
-                    }
+                } else if let Some(v) = other.strip_prefix("theme:") {
+                    self.set_setting("theme", v);
+                } else if let Some(v) = other.strip_prefix("accent:") {
+                    self.set_setting("accent", v);
                 }
             }
         }
+        self.apply_pending();
+        self.push_settings();
     }
 }
 
 fn main() -> wry::Result<()> {
     let db = Db::open().expect("cannot open database");
-    let engine = db.get("engine").unwrap_or_else(|| "duckduckgo".to_string());
+    let on = |key: &str| db.get(key).as_deref() != Some("off");
+    let engine = match db.get("engine").as_deref() {
+        Some("google") => "google".to_string(),
+        _ => "duckduckgo".to_string(),
+    };
     let home = db.get("home").unwrap_or_else(|| DEFAULT_HOME.to_string());
     let accent = db.get("accent").unwrap_or_else(|| "violet".to_string());
     let theme = db.get("theme").unwrap_or_else(|| "auto".to_string());
-    let adblock = db.get("adblock").as_deref() != Some("off");
-    let (saved_urls, saved_active) = db.load_session();
+    let adblock_off: Vec<String> = db
+        .get("adblock_off")
+        .map(|s| s.split(',').filter(|h| !h.is_empty()).map(|h| h.to_string()).collect())
+        .unwrap_or_default();
+    let sleep_minutes: u32 = db.get("sleep").and_then(|s| s.parse().ok()).unwrap_or(15);
+    let (adblock, gestures, restore, autoupdate) = (on("adblock"), on("gestures"), on("restore"), on("autoupdate"));
+    let (saved_urls, saved_active) = if restore { db.load_session() } else { (Vec::new(), 0) };
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
     let icon = Icon::from_rgba(include_bytes!("../assets/icon_64.rgba").to_vec(), 64, 64).ok();
-    let window = WindowBuilder::new()
+    // x, y, width, height saved on the previous run
+    let saved_win = db.get("win").and_then(|s| {
+        let v: Vec<f64> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if v.len() == 4 {
+            Some((v[0], v[1], v[2], v[3]))
+        } else {
+            None
+        }
+    });
+    let (w0, h0) = saved_win
+        .map(|(_, _, w, h)| (w.clamp(720.0, 7680.0), h.clamp(480.0, 4320.0)))
+        .unwrap_or((1280.0, 800.0));
+    let mut builder = WindowBuilder::new()
         .with_title("Oxide")
         .with_window_icon(icon)
-        .with_inner_size(LogicalSize::new(1280.0, 800.0))
-        .build(&event_loop)
-        .unwrap();
+        .with_decorations(false)
+        .with_inner_size(LogicalSize::new(w0, h0))
+        .with_min_inner_size(LogicalSize::new(720.0, 480.0));
+    if let Some((x, y, _, _)) = saved_win {
+        if on_screen(&event_loop, x, y) {
+            builder = builder.with_position(PhysicalPosition::new(x, y));
+        }
+    }
+    if db.get("win_max").as_deref() == Some("on") {
+        builder = builder.with_maximized(true);
+    }
+    #[cfg(windows)]
+    let builder = builder.with_undecorated_shadow(true);
+    let window = builder.build(&event_loop).unwrap();
 
     let p = proxy.clone();
-    let sidebar = WebViewBuilder::new()
-        .with_bounds(rect(0.0, 0.0, SIDEBAR_FULL, 800.0))
+    let chrome = WebViewBuilder::new()
+        .with_bounds(rect(BORDER, BORDER, 1200.0, CHROME_H))
         .with_background_color(BG)
-        .with_html(SIDEBAR_HTML)
+        .with_html(ui_html(CHROME_HTML))
         .with_initialization_script(HOTKEYS_JS)
         .with_ipc_handler(move |req| {
             let body = req.body().to_string();
             let ev = if body.starts_with("hk:") {
                 UserEvent::Key(body[3..].to_string())
             } else {
-                UserEvent::Sidebar(body)
-            };
-            let _ = p.send_event(ev);
-        })
-        .build_as_child(&window)?;
-
-    let p = proxy.clone();
-    let toolbar = WebViewBuilder::new()
-        .with_bounds(rect(SIDEBAR_FULL, 0.0, 800.0, TOOLBAR_H))
-        .with_background_color(BG)
-        .with_html(TOOLBAR_HTML)
-        .with_initialization_script(HOTKEYS_JS)
-        .with_ipc_handler(move |req| {
-            let body = req.body().to_string();
-            let ev = if body.starts_with("hk:") {
-                UserEvent::Key(body[3..].to_string())
-            } else {
-                UserEvent::Toolbar(body)
+                UserEvent::Chrome(body)
             };
             let _ = p.send_event(ev);
         })
@@ -853,22 +1827,42 @@ fn main() -> wry::Result<()> {
     let mut app = App {
         window,
         proxy,
-        sidebar,
-        toolbar,
+        chrome,
         palette: None,
+        settings: None,
+        toast_view: RefCell::new(None),
+        toast_gen: Cell::new(0),
+        settings_closed_at: None,
+        sugg: None,
+        sugg_items: Vec::new(),
+        sugg_sel: 0,
+        sugg_query: String::new(),
+        downloads: None,
+        downloads_closed_at: None,
+        dl_items: Vec::new(),
+        dl_next: 1,
+        extensions: None,
+        extensions_closed_at: None,
+        adblock_off,
+        sleep_minutes,
+        pending_refresh: false,
+        mem_text: String::new(),
         tabs: Vec::new(),
         active: 0,
         next_id: 1,
         closed: Vec::new(),
-        sw: SIDEBAR_FULL,
         accent,
         engine,
         home,
-        db,
         theme,
         adblock,
+        gestures,
+        restore,
+        autoupdate,
         zen: false,
         update_version: None,
+        update_status: String::new(),
+        db,
     };
 
     // Restore the previous session (only the active tab is loaded right away).
@@ -883,6 +1877,9 @@ fn main() -> wry::Result<()> {
             title: String::new(),
             url: u.clone(),
             loading: false,
+            asleep: false,
+            blocked: 0,
+            last_active: Instant::now(),
         });
         if i == idx {
             app.active = id;
@@ -894,57 +1891,114 @@ fn main() -> wry::Result<()> {
     app.relayout();
 
     // Quiet update check a few seconds after start.
-    {
+    if app.autoupdate {
         let p = app.proxy.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(6));
+            std::thread::sleep(Duration::from_secs(6));
             if let Some(v) = updater::latest_version() {
                 let _ = p.send_event(UserEvent::UpdateAvailable(v));
             }
         });
     }
 
+    // Once a minute: lets idle tabs fall asleep.
+    {
+        let p = app.proxy.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(60));
+            if p.send_event(UserEvent::Tick).is_err() {
+                break;
+            }
+        });
+    }
+
+    let mut edge: Option<ResizeDirection> = None;
+
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
-            Event::UserEvent(UserEvent::Sidebar(msg)) => {
-                if msg == "new" {
-                    app.run_command("new");
-                } else if let Some(id) = msg.strip_prefix("select:").and_then(|s| s.parse::<usize>().ok()) {
-                    app.select(id);
-                } else if let Some(id) = msg.strip_prefix("close:").and_then(|s| s.parse::<usize>().ok()) {
-                    app.close_tab(id);
-                } else if msg == "ready" {
-                    app.apply_look();
-                    app.apply_compact();
-                }
-                app.sync();
-                app.save_session();
-            }
-            Event::UserEvent(UserEvent::Toolbar(msg)) => {
-                match msg.as_str() {
+            Event::UserEvent(UserEvent::Chrome(msg)) => {
+                // true when the tab list or its state changed
+                let changed = match msg.as_str() {
+                    "ready" => {
+                        app.apply_look();
+                        true
+                    }
+                    "new" => {
+                        app.run_command("new");
+                        true
+                    }
                     "back" => {
                         if let Some(t) = app.active_tab() {
                             t.eval("history.back()");
                         }
+                        false
                     }
                     "forward" => {
                         if let Some(t) = app.active_tab() {
                             t.eval("history.forward()");
                         }
+                        false
                     }
                     "reload" => {
                         if let Some(t) = app.active_tab() {
                             t.eval("location.reload()");
                         }
+                        false
                     }
-                    "bookmark" => app.toggle_bookmark(),
-                    "ready" => {
-                        app.apply_look();
-                        app.sync();
+                    "bookmark" => {
+                        app.toggle_bookmark();
+                        false
                     }
-                    m if m.starts_with("go:") => app.navigate(&m[3..]),
-                    _ => {}
+                    "settings" => {
+                        app.toggle_settings();
+                        false
+                    }
+                    "dlpanel" => {
+                        app.toggle_downloads();
+                        false
+                    }
+                    "extensions" => {
+                        app.toggle_extensions();
+                        false
+                    }
+                    "drag" => {
+                        let _ = app.window.drag_window();
+                        false
+                    }
+                    "maxtoggle" => {
+                        let m = app.window.is_maximized();
+                        app.window.set_maximized(!m);
+                        false
+                    }
+                    "min" => {
+                        app.window.set_minimized(true);
+                        false
+                    }
+                    "closewin" => {
+                        app.save_session();
+                        app.save_window();
+                        *flow = ControlFlow::Exit;
+                        false
+                    }
+                    m if m.starts_with("sug:") => {
+                        app.handle_sug(&m[4..]);
+                        false
+                    }
+                    m => {
+                        if let Some(id) = m.strip_prefix("select:").and_then(|s| s.parse::<usize>().ok()) {
+                            app.select(id);
+                        } else if let Some(id) = m.strip_prefix("close:").and_then(|s| s.parse::<usize>().ok()) {
+                            app.close_tab(id);
+                        } else if let Some(t) = m.strip_prefix("go:") {
+                            app.navigate(t);
+                        }
+                        true
+                    }
+                };
+                if changed {
+                    app.sync();
+                    app.save_session();
                 }
             }
             Event::UserEvent(UserEvent::Palette(msg)) => {
@@ -969,9 +2023,26 @@ fn main() -> wry::Result<()> {
                     app.palette_query("");
                 }
             }
+            Event::UserEvent(UserEvent::Settings(msg)) => {
+                if let Some(kv) = msg.strip_prefix("set:") {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        app.set_setting(k, v);
+                    }
+                } else if let Some(c) = msg.strip_prefix("act:") {
+                    app.run_command(c);
+                    app.sync();
+                } else if msg == "close" {
+                    app.hide_settings();
+                } else if msg == "ready" {
+                    app.apply_look();
+                    app.push_settings();
+                    app.run_command("mem");
+                }
+            }
             Event::UserEvent(UserEvent::Key(k)) => {
                 match k.as_str() {
-                    "new" | "reopen" | "sidebar" | "bookmark" | "zen" | "reader" => app.run_command(&k),
+                    "new" | "reopen" | "bookmark" | "settings" | "zen" | "reader" | "dlpanel" | "zoomin" | "zoomout"
+                    | "zoomreset" => app.run_command(&k),
                     "close" => {
                         let id = app.active;
                         app.close_tab(id);
@@ -982,8 +2053,8 @@ fn main() -> wry::Result<()> {
                         }
                     }
                     "focus" => {
-                        let _ = app.toolbar.focus();
-                        let _ = app.toolbar.evaluate_script("document.getElementById('url').focus()");
+                        let _ = app.chrome.focus();
+                        let _ = app.chrome.evaluate_script("document.getElementById('url').focus()");
                     }
                     "next" => app.cycle(1),
                     "prev" => app.cycle(-1),
@@ -1015,25 +2086,120 @@ fn main() -> wry::Result<()> {
                 if let Some(i) = app.tab_index(id) {
                     app.tabs[i].url = url;
                     app.tabs[i].title.clear();
+                    app.tabs[i].blocked = 0;
                 }
+                app.apply_zoom(id);
                 app.sync();
             }
+            Event::UserEvent(UserEvent::Extensions(msg)) => app.ext_action(&msg),
+            Event::UserEvent(UserEvent::AdCount(id, n)) => {
+                if let Some(i) = app.tab_index(id) {
+                    app.tabs[i].blocked = n;
+                    if id == app.active {
+                        let _ = app.chrome.evaluate_script(&format!("setBlocked({n})"));
+                        app.push_extensions();
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::Tick) => app.tick(),
+            Event::UserEvent(UserEvent::SleepVerdict(id, keep)) => {
+                if !keep && id != app.active {
+                    if let Some(i) = app.tab_index(id) {
+                        app.tabs[i].view = None;
+                        app.tabs[i].asleep = true;
+                    }
+                    app.sync();
+                }
+            }
+            Event::UserEvent(UserEvent::MemInfo(text)) => {
+                app.mem_text = text;
+                app.push_settings();
+            }
+            Event::UserEvent(UserEvent::Sugg(msg)) => {
+                if msg == "ready" {
+                    app.push_sugg();
+                } else if let Some(i) = msg.strip_prefix("pick:").and_then(|s| s.parse::<usize>().ok()) {
+                    app.sugg_pick(i, None);
+                } else if let Some(i) = msg.strip_prefix("hover:").and_then(|s| s.parse::<usize>().ok()) {
+                    app.sugg_sel = i;
+                }
+            }
+            Event::UserEvent(UserEvent::Downloads(msg)) => app.dl_action(&msg),
+            Event::UserEvent(UserEvent::DlStart(url, path)) => {
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let id = app.dl_next;
+                app.dl_next += 1;
+                app.dl_items.push(DlItem { id, name: name.clone(), path, url, done: false, ok: false });
+                app.toast(&format!("Скачивание: {name}"));
+                app.push_downloads();
+            }
+            Event::UserEvent(UserEvent::DlDone(url, path, ok)) => {
+                let mut name = String::new();
+                if let Some(d) = app.dl_items.iter_mut().rev().find(|d| d.url == url && !d.done) {
+                    d.done = true;
+                    d.ok = ok;
+                    if let Some(p) = path {
+                        d.name = std::path::Path::new(&p)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        d.path = p;
+                    }
+                    name = d.name.clone();
+                }
+                app.toast(&if ok {
+                    format!("Скачано: {name}")
+                } else {
+                    "Не удалось скачать файл".to_string()
+                });
+                app.push_downloads();
+            }
+            Event::UserEvent(UserEvent::Toast(msg)) => app.toast(&msg),
+            Event::UserEvent(UserEvent::ToastExpire(g)) => {
+                if g == app.toast_gen.get() {
+                    *app.toast_view.borrow_mut() = None;
+                }
+            }
             Event::UserEvent(UserEvent::UpdateAvailable(v)) => {
-                app.toast(&format!("Доступна версия {v}. Ctrl+K, затем «Обновить Oxide»"));
+                app.update_status = format!("Доступна версия {v}");
+                app.toast(&format!("Доступна версия {v}. Откройте настройки, чтобы обновиться"));
                 app.update_version = Some(v);
+                app.push_settings();
+                app.sync();
+            }
+            Event::UserEvent(UserEvent::UpdateInfo(msg)) => {
+                app.update_status = msg.clone();
+                app.toast(&msg);
+                app.push_settings();
             }
             Event::UserEvent(UserEvent::UpdateReady(_)) => {
                 // The new executable is already in place: save state and start it.
                 app.save_session();
+                app.save_window();
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe).spawn();
                 }
                 *flow = ControlFlow::Exit;
             }
-            Event::UserEvent(UserEvent::Toast(msg)) => app.toast(&msg),
             Event::WindowEvent { event: WindowEvent::Resized(_), .. } => app.relayout(),
+            Event::WindowEvent { event: WindowEvent::CursorMoved { position, .. }, .. } => {
+                edge = app.edge_at(position);
+                app.window.set_cursor_icon(cursor_for(edge));
+            }
+            Event::WindowEvent {
+                event: WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. },
+                ..
+            } => {
+                if let Some(d) = edge {
+                    let _ = app.window.drag_resize_window(d);
+                }
+            }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 app.save_session();
+                app.save_window();
                 *flow = ControlFlow::Exit;
             }
             _ => {}

@@ -1,0 +1,191 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  /*OXIDE_FONT*/
+  :root { --bg: #16161a; --text: #ececef; --muted: #85858f; --accent: #8b7cf6; --w: 255,255,255;
+          --ease: cubic-bezier(.2,.8,.2,1); --spring: cubic-bezier(.34,1.56,.64,1); }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) { --bg: #fcfcfd; --text: #1b1b20; --muted: #6b6b76; --w: 0,0,0; }
+  }
+  :root[data-theme="light"] { --bg: #fcfcfd; --text: #1b1b20; --muted: #6b6b76; --w: 0,0,0; }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Inter", "SF Pro Text", "Segoe UI Variable", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased; user-select: none; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+  body { display: flex; flex-direction: column; border: 1px solid rgba(var(--w), .1); }
+  body.open .panel { animation: pop .4s var(--spring); }
+  .panel { display: flex; flex-direction: column; height: 100%; }
+
+  header { display: flex; align-items: center; justify-content: space-between; height: 52px; padding: 0 12px 0 20px;
+           flex: none; }
+  header h1 { font-size: 15px; font-weight: 600; }
+  .close { width: 28px; height: 28px; display: grid; place-items: center; border: 0; border-radius: 8px;
+           background: transparent; color: var(--muted); cursor: pointer; transition: background .15s, color .15s; }
+  .close:hover { background: rgba(var(--w), .1); color: var(--text); }
+  .close svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+
+  #scroll { flex: 1; overflow-y: auto; padding: 0 20px 18px; scrollbar-width: thin; }
+  h2 { margin: 18px 0 8px; font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase;
+       color: var(--muted); }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 40px; }
+  .row .lbl { font-size: 13.5px; }
+  .hint { margin: -2px 0 6px; font-size: 11.5px; color: var(--muted); }
+
+  .seg { display: inline-flex; padding: 3px; gap: 2px; border-radius: 10px; background: rgba(var(--w), .07); }
+  .seg button { height: 28px; padding: 0 12px; border: 0; border-radius: 8px; background: transparent;
+                color: var(--muted); font-size: 12.5px; cursor: pointer; transition: background .2s, color .2s; }
+  .seg button:hover { color: var(--text); }
+  .seg button.on { background: color-mix(in srgb, var(--accent) 26%, transparent); color: var(--text); }
+
+  .colors { display: flex; gap: 10px; }
+  .colors button { width: 24px; height: 24px; border: 0; border-radius: 50%; cursor: pointer; background: var(--c);
+                   box-shadow: 0 0 0 2px transparent; transition: transform .2s var(--ease), box-shadow .2s; }
+  .colors button:hover { transform: scale(1.12); }
+  .colors button.on { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--c); }
+
+  .sw { position: relative; flex: none; width: 38px; height: 22px; border: 0; border-radius: 11px; cursor: pointer;
+        background: rgba(var(--w), .16); transition: background .2s; }
+  .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%;
+               background: #fff; transition: transform .25s var(--ease); }
+  .sw.on { background: var(--accent); }
+  .sw.on::after { transform: translateX(16px); }
+
+  .btn { height: 32px; padding: 0 14px; border: 0; border-radius: 9px; background: rgba(var(--w), .08);
+         color: var(--text); font-size: 12.5px; cursor: pointer; transition: background .15s, transform .12s; }
+  .btn:hover { background: rgba(var(--w), .14); }
+  .btn:active { transform: scale(.97); }
+  .btn.primary { background: var(--accent); color: #fff; }
+  .btn.primary:hover { filter: brightness(1.1); }
+  .btns { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+
+  .field { display: none; gap: 8px; margin: 2px 0 6px; }
+  .field.show { display: flex; }
+  .field input { flex: 1; min-width: 0; height: 32px; border: 0; outline: 0; border-radius: 9px; padding: 0 12px;
+                 color: var(--text); font-size: 12.5px; background: rgba(var(--w), .08); user-select: text;
+                 transition: box-shadow .2s; }
+  .field input:focus { box-shadow: 0 0 0 1.5px var(--accent); }
+
+  .ver { font-size: 13.5px; font-weight: 600; }
+  .status { margin-top: 2px; font-size: 12px; color: var(--muted); min-height: 16px; }
+
+  @keyframes pop { from { opacity: 0; transform: translateY(-6px) scale(.985); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition-duration: .01ms !important; } }
+</style></head><body>
+  <div class="panel">
+    <header>
+      <h1>Настройки</h1>
+      <button class="close" onclick="ipc.postMessage('close')"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </header>
+
+    <div id="scroll">
+      <h2>Внешний вид</h2>
+      <div class="row"><span class="lbl">Тема</span>
+        <div class="seg" id="theme">
+          <button data-v="auto">Авто</button><button data-v="dark">Тёмная</button><button data-v="light">Светлая</button>
+        </div></div>
+      <div class="row"><span class="lbl">Акцентный цвет</span>
+        <div class="colors" id="accent">
+          <button data-v="violet" style="--c:#8b7cf6"></button><button data-v="blue" style="--c:#4f9cf9"></button>
+          <button data-v="pink" style="--c:#f472b6"></button><button data-v="green" style="--c:#34d399"></button>
+          <button data-v="orange" style="--c:#fb923c"></button>
+        </div></div>
+
+      <h2>Поиск</h2>
+      <div class="row"><span class="lbl">Поисковая система</span>
+        <div class="seg" id="engine">
+          <button data-v="duckduckgo">DuckDuckGo</button><button data-v="google">Google</button>
+        </div></div>
+
+      <h2>Запуск</h2>
+      <div class="row"><span class="lbl">Домашняя страница</span>
+        <div class="seg" id="homeMode"><button data-v="start">Стартовая</button><button data-v="custom">Своя</button></div></div>
+      <div class="field" id="homeField">
+        <input id="homeUrl" placeholder="Адрес, например example.com" spellcheck="false">
+        <button class="btn" onclick="ipc.postMessage('act:homecurrent')">Текущая</button>
+      </div>
+      <div class="row"><span class="lbl">Восстанавливать вкладки</span><button class="sw" id="restore"></button></div>
+
+      <h2>Приватность и страницы</h2>
+      <div class="row"><span class="lbl">Блокировать рекламу</span><button class="sw" id="adblock"></button></div>
+      <div class="row"><span class="lbl">Жесты мышью</span><button class="sw" id="gestures"></button></div>
+      <div class="hint">Применится после закрытия настроек.</div>
+      <div class="btns"><button class="btn" onclick="ipc.postMessage('act:clearhistory')">Очистить историю</button>
+        <button class="btn" onclick="ipc.postMessage('act:downloads')">Папка загрузок</button></div>
+
+      <h2>Производительность</h2>
+      <div class="row"><span class="lbl">Усыплять неактивные вкладки</span>
+        <div class="seg" id="sleep">
+          <button data-v="0">Выкл</button><button data-v="5">5 мин</button><button data-v="15">15 мин</button><button data-v="30">30 мин</button>
+        </div></div>
+      <div class="row"><span class="lbl" id="mem">Память: …</span>
+        <div class="seg" style="gap:4px"><button onclick="ipc.postMessage('act:mem')">Обновить</button>
+          <button onclick="ipc.postMessage('act:sleepnow')">Освободить</button></div></div>
+
+      <h2>Обновления</h2>
+      <div class="ver" id="ver"></div>
+      <div class="status" id="status"></div>
+      <div class="btns">
+        <button class="btn" onclick="ipc.postMessage('act:checkupdate')">Проверить</button>
+        <button class="btn primary" id="doUpdate" style="display:none" onclick="ipc.postMessage('act:update')">Обновить и перезапустить</button>
+      </div>
+      <div class="row" style="margin-top:8px"><span class="lbl">Проверять автоматически</span><button class="sw" id="autoupdate"></button></div>
+    </div>
+  </div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    const send = (k, v) => ipc.postMessage('set:' + k + '=' + v);
+
+    // segmented controls and colour dots
+    for (const id of ['theme', 'engine', 'accent', 'sleep']) {
+      $(id).addEventListener('click', e => {
+        const b = e.target.closest('button'); if (b) send(id, b.dataset.v);
+      });
+    }
+    // home page mode
+    $('homeMode').addEventListener('click', e => {
+      const b = e.target.closest('button'); if (!b) return;
+      if (b.dataset.v === 'start') send('home', 'start');
+      else { markSeg('homeMode', 'custom'); $('homeField').classList.add('show'); $('homeUrl').focus(); }
+    });
+    $('homeUrl').addEventListener('keydown', e => { if (e.key === 'Enter') send('home', $('homeUrl').value.trim()); });
+    $('homeUrl').addEventListener('blur', () => {
+      const v = $('homeUrl').value.trim(); if (v) send('home', v);
+    });
+    // switches
+    for (const id of ['restore', 'adblock', 'gestures', 'autoupdate']) {
+      $(id).addEventListener('click', () => send(id, $(id).classList.contains('on') ? 'off' : 'on'));
+    }
+
+    function markSeg(id, v) {
+      for (const b of $(id).children) b.classList.toggle('on', b.dataset.v === v);
+    }
+
+    function setState(s) {
+      markSeg('theme', s.theme);
+      markSeg('engine', s.engine);
+      markSeg('accent', s.accent);
+      markSeg('sleep', String(s.sleep));
+      $('mem').textContent = 'Память: ' + (s.mem || '…');
+      markSeg('homeMode', s.homeStart ? 'start' : 'custom');
+      $('homeField').classList.toggle('show', !s.homeStart);
+      if (document.activeElement !== $('homeUrl')) $('homeUrl').value = s.homeUrl || '';
+      for (const id of ['restore', 'adblock', 'gestures', 'autoupdate']) $(id).classList.toggle('on', !!s[id]);
+      $('ver').textContent = 'Oxide ' + s.version;
+      $('status').textContent = s.status || '';
+      $('doUpdate').style.display = s.update ? '' : 'none';
+    }
+
+    function setTheme(t) {
+      if (t === 'auto') document.documentElement.removeAttribute('data-theme');
+      else document.documentElement.setAttribute('data-theme', t);
+    }
+    function setAccent(c) { document.documentElement.style.setProperty('--accent', c); }
+
+    function openPanel() { document.body.classList.remove('open'); void document.body.offsetWidth; document.body.classList.add('open'); }
+
+    window.addEventListener('keydown', e => { if (e.key === 'Escape') ipc.postMessage('close'); });
+    window.addEventListener('blur', () => ipc.postMessage('close'));
+    openPanel();
+    ipc.postMessage('ready');
+  </script>
+</body></html>
