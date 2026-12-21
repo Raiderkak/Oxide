@@ -111,6 +111,16 @@
       <div class="btns"><button class="btn" onclick="ipc.postMessage('act:clearhistory')">Очистить историю</button>
         <button class="btn" onclick="ipc.postMessage('act:downloads')">Папка загрузок</button></div>
 
+      <h2>Сеть и обход блокировок</h2>
+      <div class="row"><span class="lbl">Обход блокировок</span>
+        <div class="seg" id="bypass">
+          <button data-v="off">Выкл</button><button data-v="list">Список</button><button data-v="all">Все сайты</button>
+        </div></div>
+      <div class="hint">Дробление TLS и DNS-over-HTTPS для YouTube, Discord, Instagram и других сайтов из списка. Помогает не против всех блокировок.</div>
+      <div class="field show"><input id="bpProxy" placeholder="Свой прокси: socks5://127.0.0.1:1080 (необязательно)" spellcheck="false"></div>
+      <div class="field show"><input id="bpHosts" placeholder="Свои сайты через запятую: example.com, site.org" spellcheck="false"></div>
+      <div class="btns"><button class="btn primary" id="bpApply" style="display:none" onclick="ipc.postMessage('act:restart')">Применить и перезапустить</button></div>
+
       <h2>Производительность</h2>
       <div class="row"><span class="lbl">Усыплять неактивные вкладки</span>
         <div class="seg" id="sleep">
@@ -128,6 +138,7 @@
         <button class="btn primary" id="doUpdate" style="display:none" onclick="ipc.postMessage('act:update')">Обновить и перезапустить</button>
       </div>
       <div class="row" style="margin-top:8px"><span class="lbl">Проверять автоматически</span><button class="sw" id="autoupdate"></button></div>
+      <div class="row"><span class="lbl">Устанавливать автоматически</span><button class="sw" id="autoinstall"></button></div>
     </div>
   </div>
 
@@ -136,7 +147,7 @@
     const send = (k, v) => ipc.postMessage('set:' + k + '=' + v);
 
     // segmented controls and colour dots
-    for (const id of ['theme', 'engine', 'accent', 'sleep']) {
+    for (const id of ['theme', 'engine', 'accent', 'sleep', 'bypass']) {
       $(id).addEventListener('click', e => {
         const b = e.target.closest('button'); if (b) send(id, b.dataset.v);
       });
@@ -151,8 +162,13 @@
     $('homeUrl').addEventListener('blur', () => {
       const v = $('homeUrl').value.trim(); if (v) send('home', v);
     });
+    // network fields: saved on Enter or when the field loses focus
+    for (const [id, key] of [['bpProxy', 'bypassproxy'], ['bpHosts', 'bypasshosts']]) {
+      $(id).addEventListener('keydown', e => { if (e.key === 'Enter') send(key, $(id).value.trim()); });
+      $(id).addEventListener('blur', () => send(key, $(id).value.trim()));
+    }
     // switches
-    for (const id of ['restore', 'adblock', 'gestures', 'autoupdate']) {
+    for (const id of ['restore', 'adblock', 'gestures', 'autoupdate', 'autoinstall']) {
       $(id).addEventListener('click', () => send(id, $(id).classList.contains('on') ? 'off' : 'on'));
     }
 
@@ -169,10 +185,15 @@
       markSeg('homeMode', s.homeStart ? 'start' : 'custom');
       $('homeField').classList.toggle('show', !s.homeStart);
       if (document.activeElement !== $('homeUrl')) $('homeUrl').value = s.homeUrl || '';
-      for (const id of ['restore', 'adblock', 'gestures', 'autoupdate']) $(id).classList.toggle('on', !!s[id]);
+      for (const id of ['restore', 'adblock', 'gestures', 'autoupdate', 'autoinstall']) $(id).classList.toggle('on', !!s[id]);
       $('ver').textContent = 'Oxide ' + s.version;
       $('status').textContent = s.status || '';
-      $('doUpdate').style.display = s.update ? '' : 'none';
+      $('doUpdate').style.display = (s.update || s.updateReady) ? '' : 'none';
+      $('doUpdate').textContent = s.updateReady ? 'Перезапустить и обновить' : 'Обновить и перезапустить';
+      markSeg('bypass', s.bypass);
+      if (document.activeElement !== $('bpProxy')) $('bpProxy').value = s.bypassProxy || '';
+      if (document.activeElement !== $('bpHosts')) $('bpHosts').value = s.bypassHosts || '';
+      $('bpApply').style.display = s.bypassDirty ? '' : 'none';
     }
 
     function setTheme(t) {

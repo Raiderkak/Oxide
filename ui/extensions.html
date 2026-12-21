@@ -17,16 +17,18 @@
 
   header { display: flex; align-items: center; height: 50px; padding: 0 20px; flex: none; }
   header h1 { font-size: 15px; font-weight: 600; }
+  #scroll { flex: 1; overflow-y: auto; padding-bottom: 14px; scrollbar-width: thin; }
 
+  h2 { margin: 14px 20px 8px; font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
   .card { margin: 0 14px 10px; padding: 14px; border-radius: 14px; background: rgba(var(--w), .06);
           border: 1px solid rgba(var(--w), .06); }
   .top { display: flex; align-items: center; gap: 12px; }
   .ico { flex: none; width: 36px; height: 36px; display: grid; place-items: center; border-radius: 10px;
-         background: linear-gradient(135deg, #8b7cf6, #f472b6); color: #fff; }
+         background: linear-gradient(135deg, #8b7cf6, #f472b6); color: #fff; font-weight: 700; font-size: 15px; }
   .ico svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .info { flex: 1; min-width: 0; }
-  .name { font-size: 13.5px; font-weight: 600; }
-  .sub { margin-top: 2px; font-size: 11.5px; color: var(--muted); }
+  .name { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { margin-top: 2px; font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .sub b { color: var(--text); font-weight: 600; }
 
   .site { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px;
@@ -43,29 +45,65 @@
   .sw.on { background: var(--accent); }
   .sw.on::after { transform: translateX(16px); }
 
-  .note { margin: 4px 20px 16px; font-size: 11.5px; line-height: 1.5; color: var(--muted); }
+  .install { display: flex; gap: 8px; margin: 0 14px 10px; }
+  .install input { flex: 1; min-width: 0; height: 34px; border: 0; outline: 0; border-radius: 10px; padding: 0 12px;
+                   color: var(--text); font-size: 12.5px; background: rgba(var(--w), .08); user-select: text;
+                   transition: box-shadow .2s; }
+  .install input:focus { box-shadow: 0 0 0 1.5px var(--accent); }
+  .btn { height: 34px; padding: 0 14px; border: 0; border-radius: 10px; background: var(--accent); color: #fff;
+         font-size: 12.5px; font-weight: 600; cursor: pointer; transition: filter .15s, transform .3s var(--spring); }
+  .btn:hover { filter: brightness(1.1); }
+  .btn:active { transform: scale(.95); }
+  .btn.busy { opacity: .6; pointer-events: none; }
+  .btn.ghost { background: rgba(var(--w), .1); color: var(--text); }
+
+  .ext { display: flex; align-items: center; gap: 12px; margin: 0 14px 8px; padding: 10px 12px; border-radius: 12px;
+         background: rgba(var(--w), .05); }
+  .ext .rm { flex: none; width: 26px; height: 26px; display: grid; place-items: center; border: 0; border-radius: 8px;
+             background: transparent; color: var(--muted); cursor: pointer; transition: background .15s, color .15s; }
+  .ext .rm:hover { background: rgba(255,80,80,.18); color: #ff6b6b; }
+  .ext .rm svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+  .ext.off .ico { filter: grayscale(1); opacity: .6; }
+  .empty { margin: 0 20px 6px; font-size: 12px; color: var(--muted); }
+
+  .note { margin: 6px 20px 4px; font-size: 11.5px; line-height: 1.5; color: var(--muted); }
+  .restart { display: none; align-items: center; justify-content: space-between; gap: 10px; margin: 6px 14px 10px;
+             padding: 10px 12px; border-radius: 12px; background: color-mix(in srgb, var(--accent) 18%, transparent);
+             font-size: 12px; }
+  .restart.show { display: flex; }
 
   @keyframes pop { from { opacity: 0; transform: translateY(-8px) scale(.96); } to { opacity: 1; transform: none; } }
   @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition-duration: .01ms !important; } }
 </style></head><body>
   <header><h1>Расширения</h1></header>
 
-  <div class="card">
-    <div class="top">
-      <div class="ico"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg></div>
-      <div class="info">
-        <div class="name">Блокировщик рекламы</div>
-        <div class="sub">Встроенное · на этой странице: <b id="count">0</b></div>
+  <div id="scroll">
+    <div class="card">
+      <div class="top">
+        <div class="ico"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg></div>
+        <div class="info">
+          <div class="name">Блокировщик рекламы</div>
+          <div class="sub">Встроенное · на этой странице: <b id="count">0</b></div>
+        </div>
+        <button class="sw" id="enabled"></button>
       </div>
-      <button class="sw" id="enabled"></button>
+      <div class="site" id="siteRow">
+        <div class="lbl">Работает на этом сайте<span id="host"></span></div>
+        <button class="sw" id="site"></button>
+      </div>
     </div>
-    <div class="site" id="siteRow">
-      <div class="lbl">Работает на этом сайте<span id="host"></span></div>
-      <button class="sw" id="site"></button>
-    </div>
-  </div>
 
-  <div class="note">Изменения применяются после закрытия панели: страница перезагрузится.</div>
+    <h2>Расширения Chrome и другие</h2>
+    <div class="install">
+      <input id="src" placeholder="Ссылка Chrome Web Store, ID, .crx/.zip или папка" spellcheck="false">
+      <button class="btn" id="go">Установить</button>
+    </div>
+    <div id="list"></div>
+    <div class="restart" id="restart"><span>Нужен перезапуск, чтобы применить изменения</span>
+      <button class="btn ghost" onclick="ipc.postMessage('restart')">Перезапустить</button></div>
+    <div class="note" id="engineNote"></div>
+    <div class="note">Блокировщик применяется после закрытия панели: страница перезагрузится.</div>
+  </div>
 
   <script>
     const $ = id => document.getElementById(id);
@@ -73,12 +111,44 @@
     $('enabled').addEventListener('click', () => send('adblock', $('enabled').classList.contains('on') ? 'off' : 'on'));
     $('site').addEventListener('click', () => send('site', $('site').classList.contains('on') ? 'off' : 'on'));
 
+    const install = () => { const v = $('src').value.trim(); if (v) { ipc.postMessage('install:' + v); $('src').value = ''; } };
+    $('go').addEventListener('click', install);
+    $('src').addEventListener('keydown', e => { if (e.key === 'Enter') install(); });
+
     function setState(s) {
       $('enabled').classList.toggle('on', !!s.enabled);
       $('site').classList.toggle('on', !!s.siteEnabled);
       $('count').textContent = s.blocked || 0;
       $('host').textContent = s.canSite ? s.host : 'Для этой страницы недоступно';
       $('siteRow').classList.toggle('off', !s.canSite || !s.enabled);
+
+      $('go').classList.toggle('busy', !!s.busy);
+      $('go').textContent = s.busy ? 'Ставлю…' : 'Установить';
+      $('restart').classList.toggle('show', !!s.restart);
+      $('engineNote').textContent = s.chromeExt
+        ? 'Расширения загружаются в движок при запуске. Часть расширений Chrome может работать не полностью.'
+        : 'В этой сборке загрузка расширений в движок недоступна: их можно скачать и хранить, но они не запустятся.';
+
+      const list = $('list');
+      list.innerHTML = '';
+      if (!s.exts || !s.exts.length) {
+        list.innerHTML = '<div class="empty">Пока нет установленных расширений</div>';
+        return;
+      }
+      for (const e of s.exts) {
+        const row = document.createElement('div');
+        row.className = 'ext' + (e.enabled ? '' : ' off');
+        row.innerHTML = '<div class="ico"></div><div class="info"><div class="name"></div><div class="sub"></div></div>' +
+                        '<button class="sw"></button><button class="rm" title="Удалить"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>';
+        row.querySelector('.ico').textContent = (e.name || '?')[0].toUpperCase();
+        row.querySelector('.name').textContent = e.name;
+        row.querySelector('.sub').textContent = (e.version ? 'v' + e.version + ' · ' : '') + (e.desc || '');
+        const sw = row.querySelector('.sw');
+        sw.classList.toggle('on', e.enabled);
+        sw.onclick = () => ipc.postMessage('toggle:' + e.id + ':' + (e.enabled ? 'off' : 'on'));
+        row.querySelector('.rm').onclick = () => ipc.postMessage('remove:' + e.id);
+        list.append(row);
+      }
     }
     function setTheme(t) {
       if (t === 'auto') document.documentElement.removeAttribute('data-theme');

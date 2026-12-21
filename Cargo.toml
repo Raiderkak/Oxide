@@ -9,6 +9,16 @@ wry = "0.50"
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 self_update = { version = "0.41", default-features = false, features = ["rustls", "archive-zip", "compression-zip-deflate"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Used only by the `chrome-ext` feature (direct access to WebView2 extension APIs).
+[target.'cfg(windows)'.dependencies]
+webview2-com = { version = "0.36", optional = true }
+windows = { version = "0.60", optional = true }
+
+[features]
+chrome-ext = ["dep:webview2-com", "dep:windows"]
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

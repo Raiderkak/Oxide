@@ -30,8 +30,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build
-        run: cargo build --release
+      # Chrome-extension support talks to WebView2 directly. If that part fails to compile,
+      # the build falls back to a version without it, so a release is still produced.
+      - name: Build (with Chrome extensions)
+        id: build_ext
+        continue-on-error: true
+        run: cargo build --release --features chrome-ext
+
+      - name: Build (fallback without Chrome extensions)
+        if: steps.build_ext.outcome == 'failure'
+        run: |
+          echo "::warning::The chrome-ext feature failed to compile; building without it."
+          cargo build --release
 
       - uses: actions/upload-artifact@v4
         with:

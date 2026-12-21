@@ -51,9 +51,17 @@
   #add svg { width: 14px; height: 14px; }
   #spacer { flex: 1; min-width: 48px; align-self: stretch; }
 
+  /* update button: appears when a new version is found / installed */
+  #upd { display: none; flex: none; height: 26px; margin-right: 4px; padding: 0 14px; border: 0; border-radius: 13px;
+         background: var(--accent); color: #fff; font-size: 12px; font-weight: 600; cursor: pointer;
+         box-shadow: 0 6px 18px -8px var(--accent); transition: transform .35s var(--spring), filter .15s; }
+  #upd.show { display: block; animation: pop .5s var(--spring); }
+  #upd:hover { filter: brightness(1.12); transform: scale(1.05); }
+  #upd.busy { cursor: default; animation: pulse 1.2s ease-in-out infinite; }
+
   /* macOS-style window buttons, kept on the right */
-  .tl { display: flex; align-items: center; gap: 8px; margin: 0 16px 0 8px; }
-  .tl button { width: 13px; height: 13px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%;
+  .tl { display: flex; align-items: center; gap: 12px; margin: 0 20px 0 10px; }
+  .tl button { width: 19px; height: 19px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%;
                cursor: default; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.25);
                transition: transform .35s var(--spring), filter .15s; }
   .tl button:hover { transform: scale(1.18); }
@@ -61,7 +69,7 @@
   .tl .min { background: #febc2e; }
   .tl .max { background: #28c840; }
   .tl .close { background: #ff5f57; }
-  .tl svg { width: 8px; height: 8px; stroke: rgba(0,0,0,.6); stroke-width: 1.7; opacity: 0; transition: opacity .15s; }
+  .tl svg { width: 11px; height: 11px; stroke: rgba(0,0,0,.6); stroke-width: 1.7; opacity: 0; transition: opacity .15s; }
   .tl:hover svg { opacity: 1; }
 
   /* ---------- floating glass toolbar ---------- */
@@ -122,6 +130,7 @@
     <div id="tabs"></div>
     <button id="add" title="Новая вкладка (Ctrl+T)" onclick="ipc.postMessage('new')"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
     <div id="spacer" data-drag="1"></div>
+    <button id="upd" onclick="ipc.postMessage('updatenow')"></button>
     <div class="tl">
       <button class="min" title="Свернуть" onclick="ipc.postMessage('min')"><svg viewBox="0 0 12 12"><path d="M2.5 6h7"/></svg></button>
       <button class="max" title="Развернуть" onclick="ipc.postMessage('maxtoggle')"><svg viewBox="0 0 12 12"><path d="M3 9l6-6M3.5 3H9v5.5"/></svg></button>
@@ -242,6 +251,13 @@
       const b = document.getElementById('dl');
       b.classList.toggle('has', n > 0);
       b.classList.toggle('busy', busy > 0);
+    }
+    function setUpdatePill(state, v) {
+      const b = document.getElementById('upd');
+      b.className = state === 'none' ? '' : 'show ' + state;
+      b.textContent = state === 'available' ? 'Обновить до ' + v
+                    : state === 'busy' ? 'Скачиваю…'
+                    : state === 'ready' ? 'Перезапустить' : '';
     }
     function setUpdate(on) { document.getElementById('gear').classList.toggle('upd', on); }
     function setMaximized(on) { document.body.classList.toggle('max', on); }

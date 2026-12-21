@@ -8,30 +8,35 @@ use self_update::backends::github::{ReleaseList, Update};
 const REPO: Option<&str> = option_env!("OXIDE_REPO");
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
-fn repo() -> Option<(&'static str, &'static str)> {
+fn repo() -> Result<(&'static str, &'static str), String> {
     REPO.and_then(|r| r.split_once('/'))
+        .ok_or_else(|| "обновления выключены в этой сборке".to_string())
 }
 
-/// Newest published version if it is greater than the running one.
-pub fn latest_version() -> Option<String> {
+pub fn current() -> &'static str {
+    CURRENT
+}
+
+/// Ok(Some(version)) if a newer release exists, Ok(None) if up to date, Err(reason) if the check failed.
+pub fn check() -> Result<Option<String>, String> {
     let (owner, name) = repo()?;
     let releases = ReleaseList::configure()
         .repo_owner(owner)
         .repo_name(name)
         .build()
-        .ok()?
+        .map_err(|e| e.to_string())?
         .fetch()
-        .ok()?;
-    releases
+        .map_err(|e| e.to_string())?;
+    Ok(releases
         .into_iter()
         .map(|r| r.version)
-        .find(|v| self_update::version::bump_is_greater(CURRENT, v).unwrap_or(false))
+        .find(|v| self_update::version::bump_is_greater(CURRENT, v).unwrap_or(false)))
 }
 
 /// Downloads the newest release and replaces the running executable.
-/// Returns the new version; the caller should restart the app.
+/// Returns the new version; the new file takes effect after a restart.
 pub fn apply() -> Result<String, String> {
-    let (owner, name) = repo().ok_or_else(|| "обновления выключены в этой сборке".to_string())?;
+    let (owner, name) = repo()?;
     let status = Update::configure()
         .repo_owner(owner)
         .repo_name(name)
@@ -45,12 +50,4 @@ pub fn apply() -> Result<String, String> {
         .update()
         .map_err(|e| e.to_string())?;
     Ok(status.version().to_string())
-}
-
-pub fn no_update_message() -> String {
-    if repo().is_some() {
-        format!("У вас последняя версия ({CURRENT})")
-    } else {
-        "Обновления выключены в этой сборке".to_string()
-    }
 }

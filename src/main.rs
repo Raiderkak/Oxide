@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bypass;
 mod db;
+#[cfg(feature = "chrome-ext")]
+mod ext_host;
+mod exts;
 mod updater;
 
 use db::Db;
@@ -25,6 +29,8 @@ use wry::{
     dpi::{LogicalPosition, LogicalSize as WSize},
     PageLoadEvent, Rect, WebView, WebViewBuilder,
 };
+#[cfg(windows)]
+use wry::WebViewBuilderExtWindows;
 
 /// Thin frame around the window: it is also the grab zone for resizing.
 const BORDER: f64 = 3.0;
@@ -47,6 +53,7 @@ const TOAST_HTML: &str = include_str!("../ui/toast.html");
 const SUGGEST_HTML: &str = include_str!("../ui/suggest.html");
 const DOWNLOADS_HTML: &str = include_str!("../ui/downloads.html");
 const FIND_JS: &str = include_str!("../ui/find.js");
+const PIP_JS: &str = include_str!("../ui/pip.js");
 const EXT_HTML: &str = include_str!("../ui/extensions.html");
 
 // Inter (SIL OFL), subset: Latin + Cyrillic + common symbols.
@@ -275,6 +282,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("homecurrent", "Сделать эту страницу домашней"),
     ("clearhistory", "Очистить историю"),
     ("extensions", "Расширения"),
+    ("restart", "Перезапустить Oxide"),
     ("sleepnow", "Освободить память (усыпить вкладки)"),
     ("find", "Найти на странице (Ctrl+F)"),
     ("dlpanel", "Загрузки (Ctrl+J)"),
@@ -305,8 +313,11 @@ enum UserEvent {
     Toast(String),
     ToastExpire(u64),
     UpdateAvailable(String),
-    UpdateInfo(String),
+    UpdateInfo(String, bool),
+    UpdateFailed(String),
     UpdateReady(String),
+    Restart,
+    ExtDone(Result<String, String>),
     Sugg(String),
     Downloads(String),
     DlStart(String, String),
@@ -357,6 +368,57 @@ impl Tab {
 }
 
 // ---------- helpers ----------
+
+/// WebView2 start-up arguments; they must be identical for every webview of the process.
+static BROWSER_ARGS: OnceLock<String> = OnceLock::new();
+
+fn new_builder<'a>() -> WebViewBuilder<'a> {
+    let b = WebViewBuilder::new();
+    #[cfg(windows)]
+    {
+        let args = BROWSER_ARGS
+            .get()
+            .map(|s| s.as_str())
+            .unwrap_or("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
+        let b = b.with_additional_browser_args(args);
+        #[cfg(feature = "chrome-ext")]
+        let b = b.with_browser_extensions_enabled(true);
+        return b;
+    }
+    #[cfg(not(windows))]
+    b
+}
+
+/// Colour of the window frame, so no white edge shows around the content.
+fn win_color(theme: &str, system: tao::window::Theme) -> (u8, u8, u8, u8) {
+    let light = match theme {
+        "light" => true,
+        "dark" => false,
+        _ => matches!(system, tao::window::Theme::Light),
+    };
+    if light {
+        (232, 232, 237, 255)
+    } else {
+        (12, 12, 15, 255)
+    }
+}
+
+/// Starts a fresh copy of the app after a short pause (so the old WebView2 processes can close).
+fn relaunch() {
+    if let Ok(exe) = std::env::current_exe() {
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("cmd")
+                .raw_arg(format!("/C ping -n 3 127.0.0.1 >nul & start \"\" \"{}\"", exe.display()))
+                .creation_flags(0x0800_0000)
+                .spawn();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::process::Command::new(exe).spawn();
+        }
+    }
+}
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
     Rect {
@@ -448,8 +510,8 @@ fn open_tab(
         proxy.clone(),
         proxy.clone(),
     );
-    let script = format!("{preamble}\n{HOTKEYS_JS}\n{GESTURES_JS}\n{ADBLOCK_JS}\n{FIND_JS}");
-    let builder = WebViewBuilder::new()
+    let script = format!("{preamble}\n{HOTKEYS_JS}\n{GESTURES_JS}\n{ADBLOCK_JS}\n{FIND_JS}\n{PIP_JS}");
+    let builder = new_builder()
         .with_bounds(bounds)
         .with_background_color(BG)
         .with_initialization_script(&script)
@@ -651,6 +713,18 @@ struct App {
     zen: bool,
     update_version: Option<String>,
     update_status: String,
+    update_ready: Option<String>,
+    restart_after: bool,
+    installing: bool,
+    autoinstall: bool,
+    bypass_mode: String,
+    bypass_proxy: String,
+    bypass_hosts: String,
+    bypass_dirty: bool,
+    ext_off: Vec<String>,
+    ext_restart: bool,
+    ext_busy: bool,
+    ext_synced: bool,
     db: Db,
 }
 
@@ -812,6 +886,16 @@ impl App {
             self.tabs[i].view = Some(v);
             self.tabs[i].asleep = false;
             self.tabs[i].last_active = Instant::now();
+            // The first page view loads the installed extensions into the engine profile.
+            #[cfg(feature = "chrome-ext")]
+            {
+                if !self.ext_synced {
+                    self.ext_synced = true;
+                    if let Some(view) = &self.tabs[i].view {
+                        ext_host::sync(view, exts::enabled_paths(&self.ext_off));
+                    }
+                }
+            }
         }
     }
 
@@ -914,7 +998,11 @@ impl App {
         }
         let _ = self
             .chrome
-            .evaluate_script(&format!("setUpdate({})", self.update_version.is_some()));
+            .evaluate_script(&format!("setUpdate({})", self.update_version.is_some() || self.update_ready.is_some()));
+        let (pill, pill_v) = self.pill_state();
+        let _ = self
+            .chrome
+            .evaluate_script(&format!("setUpdatePill('{pill}', {})", json!(pill_v)));
         let _ = self
             .chrome
             .evaluate_script(&format!("setDownloads({}, {})", self.dl_items.len(), self.dl_active()));
@@ -944,6 +1032,8 @@ impl App {
 
     fn apply_theme(&self) {
         self.eval_all_ui(&format!("setTheme('{}')", self.theme));
+        self.window
+            .set_background_color(Some(win_color(&self.theme, self.window.theme())));
     }
 
     fn apply_look(&self) {
@@ -975,7 +1065,7 @@ impl App {
                 "accent": accent_hex(&self.accent).unwrap_or("#8b7cf6"),
             });
             // Created on demand so it is always on top of the page views.
-            let view = WebViewBuilder::new()
+            let view = new_builder()
                 .with_bounds(self.toast_rect())
                 .with_background_color(BG)
                 .with_focused(false)
@@ -1018,7 +1108,7 @@ impl App {
         let p = self.proxy.clone();
         let bounds = self.palette_rect();
         // Created on demand so it is always on top of the page views.
-        self.palette = WebViewBuilder::new()
+        self.palette = new_builder()
             .with_bounds(bounds)
             .with_background_color(BG)
             .with_html(ui_html(PALETTE_HTML))
@@ -1076,8 +1166,18 @@ impl App {
         }
 
         // update offer (only when a newer version was found)
-        if let Some(v) = &self.update_version {
-            let label = format!("Обновить Oxide до {v}");
+        let update_label = if let Some(v) = &self.update_ready {
+            Some(format!("Перезапустить и обновить до {v}"))
+        } else if let Some(v) = &self.update_version {
+            Some(if self.installing {
+                "Скачиваю обновление…".to_string()
+            } else {
+                format!("Обновить Oxide до {v}")
+            })
+        } else {
+            None
+        };
+        if let Some(label) = update_label {
             if ql.is_empty() || label.to_lowercase().contains(&ql) {
                 items.push(json!({ "kind": "cmd", "title": label, "sub": "", "act": "cmd:update" }));
             }
@@ -1128,6 +1228,12 @@ impl App {
             "autoupdate": self.autoupdate,
             "sleep": self.sleep_minutes,
             "mem": self.mem_text,
+            "autoinstall": self.autoinstall,
+            "updateReady": self.update_ready,
+            "bypass": self.bypass_mode,
+            "bypassProxy": self.bypass_proxy,
+            "bypassHosts": self.bypass_hosts,
+            "bypassDirty": self.bypass_dirty,
             "update": self.update_version,
             "status": self.update_status,
         })
@@ -1156,7 +1262,7 @@ impl App {
         self.hide_sugg();
         let p = self.proxy.clone();
         let bounds = self.settings_rect();
-        self.settings = WebViewBuilder::new()
+        self.settings = new_builder()
             .with_bounds(bounds)
             .with_background_color(BG)
             .with_html(ui_html(SETTINGS_HTML))
@@ -1224,6 +1330,25 @@ impl App {
             "autoupdate" => {
                 self.autoupdate = on;
                 self.db.set("autoupdate", value);
+            }
+            "autoinstall" => {
+                self.autoinstall = on;
+                self.db.set("autoinstall", value);
+            }
+            "bypass" if matches!(value, "off" | "list" | "all") => {
+                self.bypass_mode = value.to_string();
+                self.db.set("bypass", value);
+                self.bypass_dirty = true;
+            }
+            "bypassproxy" => {
+                self.bypass_proxy = value.trim().to_string();
+                self.db.set("bypass_proxy", value.trim());
+                self.bypass_dirty = true;
+            }
+            "bypasshosts" => {
+                self.bypass_hosts = value.trim().to_string();
+                self.db.set("bypass_hosts", value.trim());
+                self.bypass_dirty = true;
             }
             _ => {}
         }
@@ -1293,7 +1418,7 @@ impl App {
                 "accent": accent_hex(&self.accent).unwrap_or("#8b7cf6"),
             });
             // Created on demand (always on top) and never takes focus from the address bar.
-            self.sugg = WebViewBuilder::new()
+            self.sugg = new_builder()
                 .with_bounds(bounds)
                 .with_background_color(BG)
                 .with_focused(false)
@@ -1386,7 +1511,7 @@ impl App {
         self.hide_sugg();
         let p = self.proxy.clone();
         let bounds = self.downloads_rect();
-        self.downloads = WebViewBuilder::new()
+        self.downloads = new_builder()
             .with_bounds(bounds)
             .with_background_color(BG)
             .with_html(ui_html(DOWNLOADS_HTML))
@@ -1554,7 +1679,7 @@ impl App {
         let (w, h) = self.size();
         let (b, ch) = (self.border(), self.chrome_h());
         let pw = 340.0_f64.min(w - 20.0).max(280.0);
-        let ph = (h - b - ch - 20.0).min(250.0).max(180.0);
+        let ph = (h - b - ch - 20.0).min(560.0).max(240.0);
         rect(w - b - pw - 10.0, b + ch + 4.0, pw, ph)
     }
 
@@ -1569,6 +1694,19 @@ impl App {
             "siteEnabled": !self.adblock_off.contains(&host),
             "blocked": blocked,
             "canSite": http && !host.is_empty(),
+            "exts": exts::list()
+                .into_iter()
+                .map(|e| json!({
+                    "id": e.id,
+                    "name": e.name,
+                    "version": e.version,
+                    "desc": e.description,
+                    "enabled": !self.ext_off.contains(&e.id),
+                }))
+                .collect::<Vec<Value>>(),
+            "chromeExt": cfg!(feature = "chrome-ext"),
+            "restart": self.ext_restart,
+            "busy": self.ext_busy,
         })
     }
 
@@ -1594,7 +1732,7 @@ impl App {
         self.hide_sugg();
         let p = self.proxy.clone();
         let bounds = self.extensions_rect();
-        self.extensions = WebViewBuilder::new()
+        self.extensions = new_builder()
             .with_bounds(bounds)
             .with_background_color(BG)
             .with_html(ui_html(EXT_HTML))
@@ -1621,6 +1759,35 @@ impl App {
         } else if msg == "ready" {
             self.apply_look();
             self.push_extensions();
+        } else if let Some(src) = msg.strip_prefix("install:") {
+            if !self.ext_busy {
+                self.ext_busy = true;
+                let src = src.to_string();
+                let p = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let _ = p.send_event(UserEvent::ExtDone(exts::install(&src)));
+                });
+                self.toast("Устанавливаю расширение…");
+            }
+            self.push_extensions();
+        } else if let Some(rest) = msg.strip_prefix("toggle:") {
+            if let Some((id, v)) = rest.rsplit_once(':') {
+                self.ext_off.retain(|x| x != id);
+                if v != "on" {
+                    self.ext_off.push(id.to_string());
+                }
+                self.db.set("ext_off", &self.ext_off.join("|"));
+                self.ext_restart = true;
+            }
+            self.push_extensions();
+        } else if let Some(id) = msg.strip_prefix("remove:") {
+            exts::remove(id);
+            self.ext_off.retain(|x| x != id);
+            self.db.set("ext_off", &self.ext_off.join("|"));
+            self.ext_restart = true;
+            self.push_extensions();
+        } else if msg == "restart" {
+            let _ = self.proxy.send_event(UserEvent::Restart);
         } else if let Some(v) = msg.strip_prefix("set:adblock=") {
             self.set_setting("adblock", v);
             self.push_extensions();
@@ -1636,6 +1803,59 @@ impl App {
             }
             self.push_extensions();
         }
+    }
+
+    // ----- updates -----
+
+    fn pill_state(&self) -> (&'static str, String) {
+        if let Some(v) = &self.update_ready {
+            ("ready", v.clone())
+        } else if self.installing {
+            ("busy", String::new())
+        } else if let Some(v) = &self.update_version {
+            ("available", v.clone())
+        } else {
+            ("none", String::new())
+        }
+    }
+
+    fn start_install(&mut self) {
+        if self.installing {
+            return;
+        }
+        self.installing = true;
+        self.update_status = "Скачиваю обновление…".to_string();
+        let p = self.proxy.clone();
+        std::thread::spawn(move || match updater::apply() {
+            Ok(v) => {
+                let _ = p.send_event(UserEvent::UpdateReady(v));
+            }
+            Err(e) => {
+                let _ = p.send_event(UserEvent::UpdateFailed(format!("Не удалось обновить: {e}")));
+            }
+        });
+        self.push_settings();
+        self.sync();
+    }
+
+    fn check_updates(&mut self, loud: bool) {
+        self.update_status = "Проверяю…".to_string();
+        self.push_settings();
+        let p = self.proxy.clone();
+        std::thread::spawn(move || match updater::check() {
+            Ok(Some(v)) => {
+                let _ = p.send_event(UserEvent::UpdateAvailable(v));
+            }
+            Ok(None) => {
+                let _ = p.send_event(UserEvent::UpdateInfo(
+                    format!("У вас последняя версия ({})", updater::current()),
+                    loud,
+                ));
+            }
+            Err(e) => {
+                let _ = p.send_event(UserEvent::UpdateInfo(format!("Не удалось проверить: {e}"), loud));
+            }
+        });
     }
 
     // ----- commands -----
@@ -1675,29 +1895,19 @@ impl App {
                 self.db.clear_history();
                 self.toast("История очищена");
             }
-            "checkupdate" => {
-                self.update_status = "Проверяю…".to_string();
-                let p = self.proxy.clone();
-                std::thread::spawn(move || match updater::latest_version() {
-                    Some(v) => {
-                        let _ = p.send_event(UserEvent::UpdateAvailable(v));
-                    }
-                    None => {
-                        let _ = p.send_event(UserEvent::UpdateInfo(updater::no_update_message()));
-                    }
-                });
-            }
+            "checkupdate" => self.check_updates(true),
             "update" => {
-                self.update_status = "Скачиваю обновление…".to_string();
-                let p = self.proxy.clone();
-                std::thread::spawn(move || match updater::apply() {
-                    Ok(v) => {
-                        let _ = p.send_event(UserEvent::UpdateReady(v));
-                    }
-                    Err(e) => {
-                        let _ = p.send_event(UserEvent::UpdateInfo(format!("Не удалось обновить: {e}")));
-                    }
-                });
+                if self.update_ready.is_some() {
+                    let _ = self.proxy.send_event(UserEvent::Restart);
+                } else if self.update_version.is_some() {
+                    self.restart_after = true;
+                    self.start_install();
+                } else {
+                    self.check_updates(true);
+                }
+            }
+            "restart" => {
+                let _ = self.proxy.send_event(UserEvent::Restart);
             }
             "extensions" => self.toggle_extensions(),
             "sleepnow" => self.sleep_now(),
@@ -1771,6 +1981,26 @@ fn main() -> wry::Result<()> {
         .unwrap_or_default();
     let sleep_minutes: u32 = db.get("sleep").and_then(|s| s.parse().ok()).unwrap_or(15);
     let (adblock, gestures, restore, autoupdate) = (on("adblock"), on("gestures"), on("restore"), on("autoupdate"));
+    let autoinstall = on("autoinstall");
+    let bypass_mode = db.get("bypass").unwrap_or_else(|| "list".to_string());
+    let bypass_proxy = db.get("bypass_proxy").unwrap_or_default();
+    let bypass_hosts = db.get("bypass_hosts").unwrap_or_default();
+    let ext_off: Vec<String> = db
+        .get("ext_off")
+        .map(|s| s.split('|').filter(|h| !h.is_empty()).map(|h| h.to_string()).collect())
+        .unwrap_or_default();
+
+    // Network options are WebView2 start-up arguments: they must be fixed before the first webview exists.
+    {
+        let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
+        if bypass_mode != "off" {
+            let local = if bypass_proxy.trim().is_empty() { bypass::start() } else { None };
+            if let Some(pac) = bypass::pac_url(&bypass_mode, &bypass_proxy, &bypass_hosts, local) {
+                args.push_str(&format!(" --proxy-pac-url={pac}"));
+            }
+        }
+        let _ = BROWSER_ARGS.set(args);
+    }
     let (saved_urls, saved_active) = if restore { db.load_session() } else { (Vec::new(), 0) };
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -1806,9 +2036,10 @@ fn main() -> wry::Result<()> {
     #[cfg(windows)]
     let builder = builder.with_undecorated_shadow(true);
     let window = builder.build(&event_loop).unwrap();
+    window.set_background_color(Some(win_color(&theme, window.theme())));
 
     let p = proxy.clone();
-    let chrome = WebViewBuilder::new()
+    let chrome = new_builder()
         .with_bounds(rect(BORDER, BORDER, 1200.0, CHROME_H))
         .with_background_color(BG)
         .with_html(ui_html(CHROME_HTML))
@@ -1862,6 +2093,18 @@ fn main() -> wry::Result<()> {
         zen: false,
         update_version: None,
         update_status: String::new(),
+        update_ready: None,
+        restart_after: false,
+        installing: false,
+        autoinstall,
+        bypass_mode,
+        bypass_proxy,
+        bypass_hosts,
+        bypass_dirty: false,
+        ext_off,
+        ext_restart: false,
+        ext_busy: false,
+        ext_synced: false,
         db,
     };
 
@@ -1890,13 +2133,19 @@ fn main() -> wry::Result<()> {
     app.show_active();
     app.relayout();
 
-    // Quiet update check a few seconds after start.
+    // Quiet update check a few seconds after start (installs by itself if that option is on).
     if app.autoupdate {
         let p = app.proxy.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(6));
-            if let Some(v) = updater::latest_version() {
-                let _ = p.send_event(UserEvent::UpdateAvailable(v));
+            match updater::check() {
+                Ok(Some(v)) => {
+                    let _ = p.send_event(UserEvent::UpdateAvailable(v));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = p.send_event(UserEvent::UpdateInfo(format!("Не удалось проверить: {e}"), false));
+                }
             }
         });
     }
@@ -1960,6 +2209,10 @@ fn main() -> wry::Result<()> {
                     }
                     "extensions" => {
                         app.toggle_extensions();
+                        false
+                    }
+                    "updatenow" => {
+                        app.run_command("update");
                         false
                     }
                     "drag" => {
@@ -2091,6 +2344,17 @@ fn main() -> wry::Result<()> {
                 app.apply_zoom(id);
                 app.sync();
             }
+            Event::UserEvent(UserEvent::ExtDone(res)) => {
+                app.ext_busy = false;
+                match res {
+                    Ok(name) => {
+                        app.ext_restart = true;
+                        app.toast(&format!("Установлено: {name}. Перезапустите Oxide"));
+                    }
+                    Err(e) => app.toast(&format!("Не удалось установить: {e}")),
+                }
+                app.push_extensions();
+            }
             Event::UserEvent(UserEvent::Extensions(msg)) => app.ext_action(&msg),
             Event::UserEvent(UserEvent::AdCount(id, n)) => {
                 if let Some(i) = app.tab_index(id) {
@@ -2165,23 +2429,48 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(UserEvent::UpdateAvailable(v)) => {
                 app.update_status = format!("Доступна версия {v}");
-                app.toast(&format!("Доступна версия {v}. Откройте настройки, чтобы обновиться"));
-                app.update_version = Some(v);
+                app.update_version = Some(v.clone());
+                if app.update_ready.is_none() && !app.installing && app.autoinstall {
+                    app.toast(&format!("Доступна версия {v}. Скачиваю…"));
+                    app.start_install();
+                } else {
+                    app.toast(&format!("Доступна версия {v}"));
+                }
                 app.push_settings();
                 app.sync();
             }
-            Event::UserEvent(UserEvent::UpdateInfo(msg)) => {
+            Event::UserEvent(UserEvent::UpdateInfo(msg, loud)) => {
+                app.update_status = msg.clone();
+                if loud {
+                    app.toast(&msg);
+                }
+                app.push_settings();
+            }
+            Event::UserEvent(UserEvent::UpdateFailed(msg)) => {
+                app.installing = false;
+                app.restart_after = false;
                 app.update_status = msg.clone();
                 app.toast(&msg);
                 app.push_settings();
+                app.sync();
             }
-            Event::UserEvent(UserEvent::UpdateReady(_)) => {
-                // The new executable is already in place: save state and start it.
+            Event::UserEvent(UserEvent::UpdateReady(v)) => {
+                // The new executable is already in place; it starts after a restart.
+                app.installing = false;
+                app.update_status = format!("Версия {v} установлена. Перезапустите Oxide");
+                app.update_ready = Some(v);
+                if app.restart_after {
+                    let _ = app.proxy.send_event(UserEvent::Restart);
+                } else {
+                    app.toast("Обновление установлено. Нажмите «Перезапустить» вверху");
+                }
+                app.push_settings();
+                app.sync();
+            }
+            Event::UserEvent(UserEvent::Restart) => {
                 app.save_session();
                 app.save_window();
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).spawn();
-                }
+                relaunch();
                 *flow = ControlFlow::Exit;
             }
             Event::WindowEvent { event: WindowEvent::Resized(_), .. } => app.relayout(),
