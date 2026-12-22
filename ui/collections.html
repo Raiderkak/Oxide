@@ -1,0 +1,126 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  /*OXIDE_FONT*/
+  :root { --bg: #16161a; --text: #f2f2f5; --muted: #8e8e98; --accent: #8b7cf6; --w: 255,255,255;
+          --ease: cubic-bezier(.2,.8,.2,1); --spring: cubic-bezier(.34,1.56,.64,1); }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) { --bg: #fcfcfd; --text: #1b1b20; --muted: #6b6b76; --w: 0,0,0; }
+  }
+  :root[data-theme="light"] { --bg: #fcfcfd; --text: #1b1b20; --muted: #6b6b76; --w: 0,0,0; }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-font-smoothing: antialiased;
+      font-family: "Inter", "SF Pro Text", "Segoe UI Variable", system-ui, sans-serif; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+  body { display: flex; flex-direction: column; border: 1px solid rgba(var(--w), .1);
+         background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 10%, var(--bg)), var(--bg) 120px);
+         animation: pop .4s var(--spring); }
+  header { display: flex; align-items: center; height: 50px; padding: 0 20px; flex: none; }
+  header h1 { font-size: 15px; font-weight: 600; }
+  .new { display: flex; gap: 8px; margin: 0 14px 12px; }
+  .new input { flex: 1; min-width: 0; height: 34px; border: 0; outline: 0; border-radius: 10px; padding: 0 12px;
+               color: var(--text); font-size: 12.5px; background: rgba(var(--w), .08); user-select: text; transition: box-shadow .2s; }
+  .new input:focus { box-shadow: 0 0 0 1.5px var(--accent); }
+  .btn { height: 34px; padding: 0 14px; border: 0; border-radius: 10px; background: var(--accent); color: #fff;
+         font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: filter .15s, transform .3s var(--spring); }
+  .btn:hover { filter: brightness(1.1); } .btn:active { transform: scale(.95); }
+  .btn.small { height: 28px; padding: 0 10px; font-size: 12px; }
+  .btn.ghost { background: rgba(var(--w), .1); color: var(--text); }
+
+  #list { flex: 1; overflow-y: auto; padding: 0 14px 14px; scrollbar-width: thin; }
+  .empty { padding: 36px 20px; text-align: center; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+  .col { margin-bottom: 10px; border-radius: 14px; background: rgba(var(--w), .05); overflow: hidden;
+         animation: rise .3s var(--ease) both; }
+  .head { display: flex; align-items: center; gap: 10px; padding: 12px 12px 8px; cursor: pointer; }
+  .bar { flex: none; width: 4px; height: 30px; border-radius: 2px; background: var(--c); }
+  .title { flex: 1; min-width: 0; }
+  .nm { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cnt { margin-top: 2px; font-size: 11.5px; color: var(--muted); }
+  .acts { display: flex; gap: 6px; padding: 0 12px 12px; flex-wrap: wrap; }
+  .del { margin-left: auto; width: 28px; height: 28px; display: grid; place-items: center; border: 0; border-radius: 8px;
+         background: transparent; color: var(--muted); cursor: pointer; transition: background .15s, color .15s; }
+  .del:hover { background: rgba(255,80,80,.18); color: #ff6b6b; }
+  .del svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .items { display: none; padding: 0 8px 10px; }
+  .col.open .items { display: block; }
+  .it { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; font-size: 12px; cursor: pointer; }
+  .it:hover { background: rgba(var(--w), .07); }
+  .it .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .it .x { flex: none; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 14px; padding: 0 4px; }
+  .it .x:hover { color: #ff6b6b; }
+
+  @keyframes pop { from { opacity: 0; transform: translateY(-8px) scale(.96); } to { opacity: 1; transform: none; } }
+  @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition-duration: .01ms !important; } }
+</style></head><body>
+  <header><h1>Коллекции</h1></header>
+  <div class="new">
+    <input id="name" placeholder="Название (необязательно)" spellcheck="false">
+    <button class="btn" id="save" title="Сохранить все открытые вкладки">Сохранить вкладки</button>
+  </div>
+  <div id="list"></div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    const send = m => ipc.postMessage(m);
+    const openIds = new Set();
+    let hasPage = false;
+
+    const save = () => { send('new:' + $('name').value.trim()); $('name').value = ''; };
+    $('save').addEventListener('click', save);
+    $('name').addEventListener('keydown', e => { if (e.key === 'Enter') save(); });
+
+    function setState(s) {
+      hasPage = !!s.hasPage;
+      const list = $('list');
+      list.innerHTML = '';
+      if (!s.cols.length) {
+        list.innerHTML = '<div class="empty">Коллекция это набор страниц, который можно сохранить<br>и открыть одним нажатием. Откройте нужные вкладки и нажмите «Сохранить вкладки».</div>';
+        return;
+      }
+      for (const c of s.cols) {
+        const el = document.createElement('div');
+        el.className = 'col' + (openIds.has(c.id) ? ' open' : '');
+        el.style.setProperty('--c', c.color || '#8b7cf6');
+        el.innerHTML = '<div class="head"><div class="bar"></div><div class="title"><div class="nm"></div><div class="cnt"></div></div></div>' +
+                       '<div class="acts"></div><div class="items"></div>';
+        el.querySelector('.nm').textContent = c.name;
+        el.querySelector('.cnt').textContent = c.items.length + ' ' + (c.items.length === 1 ? 'страница' : 'страниц');
+        el.querySelector('.head').onclick = () => { openIds.has(c.id) ? openIds.delete(c.id) : openIds.add(c.id); el.classList.toggle('open'); };
+
+        const acts = el.querySelector('.acts');
+        const all = document.createElement('button'); all.className = 'btn small'; all.textContent = 'Открыть все';
+        all.onclick = () => send('openall:' + c.id);
+        acts.append(all);
+        if (hasPage) {
+          const add = document.createElement('button'); add.className = 'btn small ghost'; add.textContent = '+ Эта страница';
+          add.onclick = () => send('addpage:' + c.id);
+          acts.append(add);
+        }
+        const del = document.createElement('button'); del.className = 'del'; del.title = 'Удалить коллекцию';
+        del.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>';
+        del.onclick = () => send('delete:' + c.id);
+        acts.append(del);
+
+        const items = el.querySelector('.items');
+        c.items.forEach((it, i) => {
+          const row = document.createElement('div'); row.className = 'it';
+          row.innerHTML = '<span class="t"></span><button class="x" title="Убрать">×</button>';
+          row.querySelector('.t').textContent = it.title || it.url;
+          row.onclick = () => send('open:' + c.id + ':' + i);
+          row.querySelector('.x').onclick = e => { e.stopPropagation(); send('delitem:' + c.id + ':' + i); };
+          items.append(row);
+        });
+        list.append(el);
+      }
+    }
+    function setTheme(t) {
+      if (t === 'auto') document.documentElement.removeAttribute('data-theme');
+      else document.documentElement.setAttribute('data-theme', t);
+    }
+    function setAccent(c) { document.documentElement.style.setProperty('--accent', c); }
+
+    window.addEventListener('keydown', e => { if (e.key === 'Escape') send('close'); });
+    window.addEventListener('blur', () => send('close'));
+    send('ready');
+  </script>
+</body></html>

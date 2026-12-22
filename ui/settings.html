@@ -89,6 +89,8 @@
           <button data-v="orange" style="--c:#fb923c"></button>
         </div></div>
 
+      <div class="row"><span class="lbl">Боковая панель с приложениями</span><button class="sw" id="sidebar"></button></div>
+
       <h2>Поиск</h2>
       <div class="row"><span class="lbl">Поисковая система</span>
         <div class="seg" id="engine">
@@ -168,7 +170,7 @@
       $(id).addEventListener('blur', () => send(key, $(id).value.trim()));
     }
     // switches
-    for (const id of ['restore', 'adblock', 'gestures', 'autoupdate', 'autoinstall']) {
+    for (const id of ['restore', 'adblock', 'gestures', 'autoupdate', 'autoinstall', 'sidebar']) {
       $(id).addEventListener('click', () => send(id, $(id).classList.contains('on') ? 'off' : 'on'));
     }
 
@@ -185,7 +187,7 @@
       markSeg('homeMode', s.homeStart ? 'start' : 'custom');
       $('homeField').classList.toggle('show', !s.homeStart);
       if (document.activeElement !== $('homeUrl')) $('homeUrl').value = s.homeUrl || '';
-      for (const id of ['restore', 'adblock', 'gestures', 'autoupdate', 'autoinstall']) $(id).classList.toggle('on', !!s[id]);
+      for (const id of ['restore', 'adblock', 'gestures', 'autoupdate', 'autoinstall', 'sidebar']) $(id).classList.toggle('on', !!s[id]);
       $('ver').textContent = 'Oxide ' + s.version;
       $('status').textContent = s.status || '';
       $('doUpdate').style.display = (s.update || s.updateReady) ? '' : 'none';

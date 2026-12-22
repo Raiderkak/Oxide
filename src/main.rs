@@ -5,12 +5,15 @@ mod db;
 #[cfg(feature = "chrome-ext")]
 mod ext_host;
 mod exts;
+#[cfg(feature = "netblock")]
+mod netblock;
 mod updater;
 
 use db::Db;
 use serde_json::{json, Value};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     path::PathBuf,
     sync::OnceLock,
     time::{Duration, Instant},
@@ -54,6 +57,15 @@ const SUGGEST_HTML: &str = include_str!("../ui/suggest.html");
 const DOWNLOADS_HTML: &str = include_str!("../ui/downloads.html");
 const FIND_JS: &str = include_str!("../ui/find.js");
 const PIP_JS: &str = include_str!("../ui/pip.js");
+const SIDE_HTML: &str = include_str!("../ui/side.html");
+const APPS_HTML: &str = include_str!("../ui/apps.html");
+const COLLECTIONS_HTML: &str = include_str!("../ui/collections.html");
+
+/// Width of the left strip with app icons, and of the opened app panel.
+const STRIP_W: f64 = 56.0;
+const PANEL_W: f64 = 420.0;
+const ACCENTS: [&str; 5] = ["#8b7cf6", "#4f9cf9", "#f472b6", "#34d399", "#fb923c"];
+const MOBILE_UA: &str = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
 const EXT_HTML: &str = include_str!("../ui/extensions.html");
 
 // Inter (SIL OFL), subset: Latin + Cyrillic + common symbols.
@@ -82,10 +94,11 @@ window.addEventListener('keydown', e => {
   else if (k === 'tab') a = e.shiftKey ? 'prev' : 'next';
   else if (k === 'f' && e.shiftKey) a = 'zen';
   else if (k === 'e' && e.shiftKey) a = 'reader';
+  else if (k === 'b' && e.shiftKey) a = 'sidebar';
   else if (k === '=' || k === '+') a = 'zoomin';
   else if (k === '-') a = 'zoomout';
   else if (k === '0') a = 'zoomreset';
-  else a = { w: 'close', l: 'focus', r: 'reload', k: 'palette', d: 'bookmark', j: 'dlpanel', ',': 'settings' }[k];
+  else a = { w: 'close', l: 'focus', r: 'reload', k: 'palette', d: 'bookmark', j: 'dlpanel', ',': 'settings', '\\': 'split' }[k];
   if (a) { e.preventDefault(); window.ipc.postMessage('hk:' + a); }
 }, true);
 window.addEventListener('wheel', e => {
@@ -93,6 +106,13 @@ window.addEventListener('wheel', e => {
   e.preventDefault();
   window.ipc.postMessage('hk:' + (e.deltaY < 0 ? 'zoomin' : 'zoomout'));
 }, { passive: false, capture: true });
+// tells the browser which pane (split view) the user is working in
+(() => {
+  let last = 0;
+  const ping = () => { const t = Date.now(); if (t - last > 400) { last = t; window.ipc.postMessage('hk:pane'); } };
+  window.addEventListener('focus', ping);
+  window.addEventListener('mousedown', ping, true);
+})();
 "#;
 
 // Right mouse button drag: left = back, right = forward, up = top, down = bottom.
@@ -281,6 +301,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("homestart", "Домашняя страница: стартовая"),
     ("homecurrent", "Сделать эту страницу домашней"),
     ("clearhistory", "Очистить историю"),
+    ("sidebar", "Боковая панель: показать или скрыть"),
+    ("split", "Разделить экран (Ctrl+\\)"),
+    ("collections", "Коллекции"),
+    ("apps", "Приложения боковой панели"),
     ("extensions", "Расширения"),
     ("restart", "Перезапустить Oxide"),
     ("sleepnow", "Освободить память (усыпить вкладки)"),
@@ -324,9 +348,15 @@ enum UserEvent {
     DlDone(String, Option<String>, bool),
     Extensions(String),
     AdCount(usize, u32),
+    /// A request was cancelled by the network filter of this tab.
+    NetBlocked(usize),
     Tick,
     SleepVerdict(usize, bool),
     MemInfo(String),
+    Side(String),
+    Apps(String),
+    Collections(String),
+    PaneFocus(usize),
 }
 
 struct Tab {
@@ -340,6 +370,8 @@ struct Tab {
     asleep: bool,
     /// Ads blocked on the current page (reported by the page script).
     blocked: u32,
+    /// Requests cancelled by the network filter on the current page.
+    net_blocked: u32,
     last_active: Instant,
 }
 
@@ -420,6 +452,43 @@ fn relaunch() {
     }
 }
 
+fn default_apps() -> Vec<Value> {
+    vec![
+        json!({ "id": "youtube", "name": "YouTube", "url": "https://m.youtube.com", "color": "#ff3b30", "mobile": true }),
+        json!({ "id": "telegram", "name": "Telegram", "url": "https://web.telegram.org/k/", "color": "#2aabee", "mobile": false }),
+        json!({ "id": "discord", "name": "Discord", "url": "https://discord.com/app", "color": "#5865f2", "mobile": false }),
+    ]
+}
+
+/// A web app shown in the side panel (not a tab).
+fn open_panel(
+    window: &Window,
+    proxy: &EventLoopProxy<UserEvent>,
+    url: &str,
+    bounds: Rect,
+    mobile: bool,
+    preamble: &str,
+) -> wry::Result<WebView> {
+    let p = proxy.clone();
+    let script = format!("{preamble}\n{HOTKEYS_JS}\n{ADBLOCK_JS}");
+    let mut b = new_builder()
+        .with_bounds(bounds)
+        .with_background_color(BG)
+        .with_initialization_script(&script)
+        .with_ipc_handler(move |req| {
+            if let Some(k) = req.body().strip_prefix("hk:") {
+                if hotkey_ok(k) {
+                    let _ = p.send_event(UserEvent::Key(k.to_string()));
+                }
+            }
+        })
+        .with_url(url);
+    if mobile {
+        b = b.with_user_agent(MOBILE_UA);
+    }
+    b.build_as_child(window)
+}
+
 fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
     Rect {
         position: LogicalPosition::new(x, y).into(),
@@ -480,7 +549,7 @@ fn hotkey_ok(k: &str) -> bool {
     matches!(
         k,
         "new" | "close" | "focus" | "reload" | "next" | "prev" | "palette" | "bookmark" | "settings"
-            | "reopen" | "zen" | "reader" | "dlpanel" | "zoomin" | "zoomout" | "zoomreset"
+            | "reopen" | "zen" | "reader" | "dlpanel" | "zoomin" | "zoomout" | "zoomreset" | "sidebar" | "split"
     )
 }
 
@@ -519,7 +588,9 @@ fn open_tab(
         .with_ipc_handler(move |req| {
             let body = req.body();
             if let Some(k) = body.strip_prefix("hk:") {
-                if hotkey_ok(k) {
+                if k == "pane" {
+                    let _ = p1.send_event(UserEvent::PaneFocus(id));
+                } else if hotkey_ok(k) {
                     let _ = p1.send_event(UserEvent::Key(k.to_string()));
                 }
             } else if let Some(n) = body.strip_prefix("adb:").and_then(|v| v.parse::<u32>().ok()) {
@@ -725,6 +796,17 @@ struct App {
     ext_restart: bool,
     ext_busy: bool,
     ext_synced: bool,
+    side: Option<WebView>,
+    side_on: bool,
+    apps: Vec<Value>,
+    app_views: HashMap<String, WebView>,
+    app_open: Option<String>,
+    apps_panel: Option<WebView>,
+    apps_closed_at: Option<Instant>,
+    collections: Vec<Value>,
+    col_panel: Option<WebView>,
+    col_closed_at: Option<Instant>,
+    split: Option<(usize, usize)>,
     db: Db,
 }
 
@@ -752,10 +834,83 @@ impl App {
         }
     }
 
+    fn strip_w(&self) -> f64 {
+        if self.side_on && !self.zen {
+            STRIP_W
+        } else {
+            0.0
+        }
+    }
+
+    fn panel_w(&self) -> f64 {
+        if self.app_open.is_some() && self.side_on && !self.zen {
+            let (w, _) = self.size();
+            PANEL_W.min(w * 0.5)
+        } else {
+            0.0
+        }
+    }
+
+    /// Left edge of the page area: after the app strip and the opened app panel.
+    fn content_x(&self) -> f64 {
+        self.border() + self.strip_w() + self.panel_w()
+    }
+
     fn content_rect(&self) -> Rect {
         let (w, h) = self.size();
         let (b, ch) = (self.border(), self.chrome_h());
-        rect(b, b + ch, (w - 2.0 * b).max(0.0), (h - 2.0 * b - ch).max(0.0))
+        let x = self.content_x();
+        rect(x, b + ch, (w - b - x).max(0.0), (h - 2.0 * b - ch).max(0.0))
+    }
+
+    /// Page area of one tab: half of the window in split view, otherwise all of it.
+    fn rect_for_tab(&self, id: usize) -> Rect {
+        if let Some((l, r)) = self.split {
+            let (w, h) = self.size();
+            let (b, ch) = (self.border(), self.chrome_h());
+            let x = self.content_x();
+            let total = (w - b - x).max(0.0);
+            let half = ((total - 4.0) / 2.0).max(0.0);
+            let (y, hh) = (b + ch, (h - 2.0 * b - ch).max(0.0));
+            if id == l {
+                return rect(x, y, half, hh);
+            }
+            if id == r {
+                return rect(x + half + 4.0, y, half, hh);
+            }
+        }
+        self.content_rect()
+    }
+
+    fn side_rect(&self) -> Rect {
+        let (_, h) = self.size();
+        let (b, ch) = (self.border(), self.chrome_h());
+        rect(b, b + ch, STRIP_W, (h - 2.0 * b - ch).max(0.0))
+    }
+
+    fn app_panel_rect(&self) -> Rect {
+        let (_, h) = self.size();
+        let (b, ch) = (self.border(), self.chrome_h());
+        rect(b + STRIP_W, b + ch, self.panel_w(), (h - 2.0 * b - ch).max(0.0))
+    }
+
+    /// Panels that open next to the left strip (apps manager, collections).
+    fn left_panel_rect(&self, width: f64, max_h: f64) -> Rect {
+        let (w, h) = self.size();
+        let (b, ch) = (self.border(), self.chrome_h());
+        let strip = if self.side_on && !self.zen { STRIP_W } else { 0.0 };
+        let x = b + strip + 8.0;
+        let pw = width.min(w - x - 10.0).max(280.0);
+        let ph = (h - b - ch - 20.0).min(max_h).max(240.0);
+        rect(x, b + ch + 4.0, pw, ph)
+    }
+
+    fn apps_rect(&self) -> Rect {
+        self.left_panel_rect(360.0, 520.0)
+    }
+
+    fn col_rect(&self) -> Rect {
+        self.left_panel_rect(380.0, 560.0)
     }
 
     fn palette_rect(&self) -> Rect {
@@ -793,11 +948,25 @@ impl App {
         let (w, _) = self.size();
         let b = self.border();
         let _ = self.chrome.set_bounds(rect(b, b, (w - 2.0 * b).max(0.0), CHROME_H));
-        let c = self.content_rect();
         for t in &self.tabs {
             if let Some(v) = &t.view {
-                let _ = v.set_bounds(c);
+                let _ = v.set_bounds(self.rect_for_tab(t.id));
             }
+        }
+        if let Some(s) = &self.side {
+            let _ = s.set_bounds(self.side_rect());
+            let _ = s.set_visible(self.side_on && !self.zen);
+        }
+        for (id, v) in &self.app_views {
+            let _ = v.set_bounds(self.app_panel_rect());
+            let shown = self.app_open.as_deref() == Some(id.as_str()) && self.side_on && !self.zen;
+            let _ = v.set_visible(shown);
+        }
+        if let Some(p) = &self.apps_panel {
+            let _ = p.set_bounds(self.apps_rect());
+        }
+        if let Some(p) = &self.col_panel {
+            let _ = p.set_bounds(self.col_rect());
         }
         if let Some(p) = &self.palette {
             let _ = p.set_bounds(self.palette_rect());
@@ -853,7 +1022,8 @@ impl App {
 
     fn show_active(&self) {
         for t in &self.tabs {
-            t.show(t.id == self.active);
+            let in_split = self.split.map_or(false, |(l, r)| t.id == l || t.id == r);
+            t.show(t.id == self.active || in_split);
         }
     }
 
@@ -862,7 +1032,7 @@ impl App {
         if self.tabs[i].view.is_some() {
             return;
         }
-        let bounds = self.content_rect();
+        let bounds = self.rect_for_tab(id);
         let url = self.tabs[i].url.clone();
         let start = if url == START_URL {
             json!({
@@ -883,6 +1053,18 @@ impl App {
             start
         );
         if let Ok(v) = open_tab(&self.window, &self.proxy, id, &url, bounds, &preamble) {
+            // Settings changes rebuild the page views, so the values can be captured here.
+            #[cfg(feature = "netblock")]
+            {
+                let _ = netblock::enable_passwords(&v);
+                if self.adblock {
+                    let p = self.proxy.clone();
+                    let count = Box::new(move || {
+                        let _ = p.send_event(UserEvent::NetBlocked(id));
+                    });
+                    let _ = netblock::attach(&v, self.adblock_off.clone(), count);
+                }
+            }
             self.tabs[i].view = Some(v);
             self.tabs[i].asleep = false;
             self.tabs[i].last_active = Instant::now();
@@ -911,6 +1093,7 @@ impl App {
             loading: false,
             asleep: false,
             blocked: 0,
+            net_blocked: 0,
             last_active: Instant::now(),
         });
         self.active = id;
@@ -921,6 +1104,9 @@ impl App {
     fn close_tab(&mut self, id: usize) {
         let Some(pos) = self.tab_index(id) else { return };
         let t = self.tabs.remove(pos);
+        if self.split.map_or(false, |(l, r)| l == id || r == id) {
+            self.split = None;
+        }
         if t.url.starts_with("http") {
             self.closed.push(t.url.clone());
             if self.closed.len() > 20 {
@@ -941,9 +1127,16 @@ impl App {
     fn select(&mut self, id: usize) {
         if self.tab_index(id).is_some() {
             self.touch_active();
+            if let Some((l, r)) = self.split {
+                if id != l && id != r {
+                    // in split view the chosen tab replaces the tab of the active pane
+                    self.split = Some(if self.active == r { (l, id) } else { (id, r) });
+                }
+            }
             self.active = id;
             self.ensure_view(id);
             self.show_active();
+            self.relayout();
         }
     }
 
@@ -982,7 +1175,7 @@ impl App {
         let list: Vec<Value> = self
             .tabs
             .iter()
-            .map(|t| json!({ "id": t.id, "title": t.display_title(), "url": t.url, "loading": t.loading, "asleep": t.asleep }))
+            .map(|t| json!({ "id": t.id, "title": t.display_title(), "url": t.url, "loading": t.loading, "asleep": t.asleep, "pair": self.split.map_or(false, |(l, r)| t.id == l || t.id == r) }))
             .collect();
         let _ = self
             .chrome
@@ -994,7 +1187,7 @@ impl App {
             let _ = self
                 .chrome
                 .evaluate_script(&format!("setStarred({})", self.db.is_bookmarked(&t.url)));
-            let _ = self.chrome.evaluate_script(&format!("setBlocked({})", t.blocked));
+            let _ = self.chrome.evaluate_script(&format!("setBlocked({})", t.blocked + t.net_blocked));
         }
         let _ = self
             .chrome
@@ -1020,6 +1213,15 @@ impl App {
             let _ = p.evaluate_script(js);
         }
         if let Some(p) = &self.extensions {
+            let _ = p.evaluate_script(js);
+        }
+        if let Some(p) = &self.side {
+            let _ = p.evaluate_script(js);
+        }
+        if let Some(p) = &self.apps_panel {
+            let _ = p.evaluate_script(js);
+        }
+        if let Some(p) = &self.col_panel {
             let _ = p.evaluate_script(js);
         }
     }
@@ -1105,6 +1307,8 @@ impl App {
         self.hide_downloads();
         self.hide_extensions();
         self.hide_sugg();
+        self.hide_apps();
+        self.hide_collections();
         let p = self.proxy.clone();
         let bounds = self.palette_rect();
         // Created on demand so it is always on top of the page views.
@@ -1229,6 +1433,7 @@ impl App {
             "sleep": self.sleep_minutes,
             "mem": self.mem_text,
             "autoinstall": self.autoinstall,
+            "sidebar": self.side_on,
             "updateReady": self.update_ready,
             "bypass": self.bypass_mode,
             "bypassProxy": self.bypass_proxy,
@@ -1260,6 +1465,8 @@ impl App {
         self.hide_downloads();
         self.hide_extensions();
         self.hide_sugg();
+        self.hide_apps();
+        self.hide_collections();
         let p = self.proxy.clone();
         let bounds = self.settings_rect();
         self.settings = new_builder()
@@ -1334,6 +1541,9 @@ impl App {
             "autoinstall" => {
                 self.autoinstall = on;
                 self.db.set("autoinstall", value);
+            }
+            "sidebar" => {
+                self.set_side(on);
             }
             "bypass" if matches!(value, "off" | "list" | "all") => {
                 self.bypass_mode = value.to_string();
@@ -1509,6 +1719,8 @@ impl App {
         self.hide_settings();
         self.hide_extensions();
         self.hide_sugg();
+        self.hide_apps();
+        self.hide_collections();
         let p = self.proxy.clone();
         let bounds = self.downloads_rect();
         self.downloads = new_builder()
@@ -1685,7 +1897,7 @@ impl App {
 
     fn ext_state(&self) -> Value {
         let (host, blocked, http) = match self.active_tab() {
-            Some(t) => (host_of(&t.url), t.blocked, t.url.starts_with("http")),
+            Some(t) => (host_of(&t.url), t.blocked + t.net_blocked, t.url.starts_with("http")),
             None => (String::new(), 0, false),
         };
         json!({
@@ -1730,6 +1942,8 @@ impl App {
         self.hide_settings();
         self.hide_downloads();
         self.hide_sugg();
+        self.hide_apps();
+        self.hide_collections();
         let p = self.proxy.clone();
         let bounds = self.extensions_rect();
         self.extensions = new_builder()
@@ -1803,6 +2017,406 @@ impl App {
             }
             self.push_extensions();
         }
+    }
+
+    // ----- side strip, app panel, split view, collections -----
+
+    fn create_side(&mut self) {
+        if self.side.is_some() {
+            return;
+        }
+        let p = self.proxy.clone();
+        let bounds = self.side_rect();
+        self.side = new_builder()
+            .with_bounds(bounds)
+            .with_background_color(BG)
+            .with_html(ui_html(SIDE_HTML))
+            .with_ipc_handler(move |req| {
+                let _ = p.send_event(UserEvent::Side(req.body().to_string()));
+            })
+            .build_as_child(&self.window)
+            .ok();
+    }
+
+    fn push_side(&self) {
+        if let Some(s) = &self.side {
+            let _ = s.evaluate_script(&format!(
+                "setApps({}, {}, {})",
+                json!(self.apps),
+                json!(self.app_open),
+                self.split.is_some()
+            ));
+        }
+    }
+
+    fn set_side(&mut self, on: bool) {
+        self.side_on = on;
+        self.db.set("sidebar", if on { "on" } else { "off" });
+        if on {
+            self.create_side();
+        } else {
+            self.side = None;
+            self.app_open = None;
+        }
+        self.relayout();
+        self.push_side();
+    }
+
+    fn save_apps(&self) {
+        self.db.set("sidebar_apps", &Value::Array(self.apps.clone()).to_string());
+    }
+
+    fn toggle_app(&mut self, id: &str) {
+        if self.app_open.as_deref() == Some(id) {
+            self.app_open = None;
+        } else if self.app_views.contains_key(id) {
+            self.app_open = Some(id.to_string());
+        } else if let Some(app) = self.apps.iter().find(|a| a["id"] == id).cloned() {
+            let url = app["url"].as_str().unwrap_or("").to_string();
+            let mobile = app["mobile"].as_bool().unwrap_or(false);
+            let pre = format!(
+                "window.__rbAdblock={};window.__rbAdblockOff={};",
+                self.adblock,
+                json!(self.adblock_off)
+            );
+            // set first: the panel width (and so its rectangle) depends on it
+            self.app_open = Some(id.to_string());
+            let bounds = self.app_panel_rect();
+            match open_panel(&self.window, &self.proxy, &url, bounds, mobile, &pre) {
+                Ok(v) => {
+                    #[cfg(feature = "netblock")]
+                    {
+                        let _ = netblock::enable_passwords(&v);
+                        if self.adblock {
+                            let _ = netblock::attach(&v, self.adblock_off.clone(), Box::new(|| {}));
+                        }
+                    }
+                    self.app_views.insert(id.to_string(), v);
+                }
+                Err(_) => self.app_open = None,
+            }
+        }
+        self.relayout();
+        self.push_side();
+        self.sync();
+    }
+
+    fn toggle_split(&mut self) {
+        if self.split.is_some() {
+            self.split = None;
+        } else {
+            let a = self.active;
+            let partner = self
+                .tabs
+                .iter()
+                .filter(|t| t.id != a)
+                .max_by_key(|t| t.last_active)
+                .map(|t| t.id);
+            let partner = match partner {
+                Some(id) => id,
+                None => {
+                    let home = self.home.clone();
+                    self.new_tab(&home);
+                    let pid = self.active;
+                    self.active = a;
+                    pid
+                }
+            };
+            self.split = Some((a, partner));
+            self.ensure_view(a);
+            self.ensure_view(partner);
+        }
+        self.show_active();
+        self.relayout();
+        self.sync();
+        self.push_side();
+    }
+
+    /// Opens several pages as tabs; only the first one is loaded right away.
+    fn open_urls(&mut self, urls: &[String]) {
+        if urls.is_empty() {
+            return;
+        }
+        self.touch_active();
+        let mut first = None;
+        for u in urls.iter().take(30) {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.tabs.push(Tab {
+                id,
+                view: None,
+                title: String::new(),
+                url: u.clone(),
+                loading: false,
+                asleep: true,
+                blocked: 0,
+                net_blocked: 0,
+                last_active: Instant::now(),
+            });
+            if first.is_none() {
+                first = Some(id);
+            }
+        }
+        if let Some(id) = first {
+            self.select(id);
+        }
+    }
+
+    // ----- apps manager panel -----
+
+    fn push_apps(&self) {
+        if let Some(p) = &self.apps_panel {
+            let _ = p.evaluate_script(&format!("setState({})", json!({ "apps": self.apps })));
+        }
+    }
+
+    fn toggle_apps(&mut self) {
+        if self.apps_panel.is_some() {
+            self.hide_apps();
+            return;
+        }
+        if let Some(t) = self.apps_closed_at {
+            if t.elapsed() < Duration::from_millis(300) {
+                return;
+            }
+        }
+        self.hide_palette();
+        self.hide_settings();
+        self.hide_downloads();
+        self.hide_extensions();
+        self.hide_collections();
+        self.hide_sugg();
+        let p = self.proxy.clone();
+        let bounds = self.apps_rect();
+        self.apps_panel = new_builder()
+            .with_bounds(bounds)
+            .with_background_color(BG)
+            .with_html(ui_html(APPS_HTML))
+            .with_ipc_handler(move |req| {
+                let _ = p.send_event(UserEvent::Apps(req.body().to_string()));
+            })
+            .build_as_child(&self.window)
+            .ok();
+    }
+
+    fn hide_apps(&mut self) {
+        if self.apps_panel.take().is_some() {
+            self.apps_closed_at = Some(Instant::now());
+            if let Some(v) = self.active_tab().and_then(|t| t.view.as_ref()) {
+                let _ = v.focus();
+            }
+        }
+    }
+
+    fn apps_action(&mut self, msg: &str) {
+        if msg == "close" {
+            self.hide_apps();
+            return;
+        }
+        if msg == "ready" {
+            self.apply_look();
+        } else if let Some(js) = msg.strip_prefix("add:") {
+            let v: Value = serde_json::from_str(js).unwrap_or(Value::Null);
+            let name = v["name"].as_str().unwrap_or("").trim().to_string();
+            let mut url = v["url"].as_str().unwrap_or("").trim().to_string();
+            if !name.is_empty() && !url.is_empty() {
+                if !url.contains("://") {
+                    url = format!("https://{url}");
+                }
+                let n = self
+                    .apps
+                    .iter()
+                    .filter_map(|a| {
+                        a["id"]
+                            .as_str()
+                            .and_then(|s| s.strip_prefix('a'))
+                            .and_then(|s| s.parse::<u32>().ok())
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                let color = ACCENTS[self.apps.len() % ACCENTS.len()];
+                self.apps.push(json!({
+                    "id": format!("a{n}"),
+                    "name": name,
+                    "url": url,
+                    "color": color,
+                    "mobile": v["mobile"].as_bool().unwrap_or(false),
+                }));
+                self.save_apps();
+            }
+        } else if let Some(id) = msg.strip_prefix("remove:") {
+            self.apps.retain(|a| a["id"] != id);
+            self.app_views.remove(id);
+            if self.app_open.as_deref() == Some(id) {
+                self.app_open = None;
+            }
+            self.save_apps();
+            self.relayout();
+        } else if msg == "reset" {
+            self.apps = default_apps();
+            self.app_views.clear();
+            self.app_open = None;
+            self.save_apps();
+            self.relayout();
+        }
+        self.push_apps();
+        self.push_side();
+        self.sync();
+    }
+
+    // ----- collections panel -----
+
+    fn save_collections(&self) {
+        self.db
+            .set("collections", &Value::Array(self.collections.clone()).to_string());
+    }
+
+    fn push_collections(&self) {
+        if let Some(p) = &self.col_panel {
+            let has_page = self.active_tab().map(|t| t.url.starts_with("http")).unwrap_or(false);
+            let _ = p.evaluate_script(&format!(
+                "setState({})",
+                json!({ "cols": self.collections, "hasPage": has_page })
+            ));
+        }
+    }
+
+    fn toggle_collections(&mut self) {
+        if self.col_panel.is_some() {
+            self.hide_collections();
+            return;
+        }
+        if let Some(t) = self.col_closed_at {
+            if t.elapsed() < Duration::from_millis(300) {
+                return;
+            }
+        }
+        self.hide_palette();
+        self.hide_settings();
+        self.hide_downloads();
+        self.hide_extensions();
+        self.hide_apps();
+        self.hide_sugg();
+        let p = self.proxy.clone();
+        let bounds = self.col_rect();
+        self.col_panel = new_builder()
+            .with_bounds(bounds)
+            .with_background_color(BG)
+            .with_html(ui_html(COLLECTIONS_HTML))
+            .with_ipc_handler(move |req| {
+                let _ = p.send_event(UserEvent::Collections(req.body().to_string()));
+            })
+            .build_as_child(&self.window)
+            .ok();
+    }
+
+    fn hide_collections(&mut self) {
+        if self.col_panel.take().is_some() {
+            self.col_closed_at = Some(Instant::now());
+            if let Some(v) = self.active_tab().and_then(|t| t.view.as_ref()) {
+                let _ = v.focus();
+            }
+        }
+    }
+
+    fn col_action(&mut self, msg: &str) {
+        if msg == "close" {
+            self.hide_collections();
+            return;
+        }
+        if msg == "ready" {
+            self.apply_look();
+        } else if let Some(name) = msg.strip_prefix("new:") {
+            let items: Vec<Value> = self
+                .tabs
+                .iter()
+                .filter(|t| t.url.starts_with("http"))
+                .map(|t| json!({ "url": t.url, "title": t.display_title() }))
+                .collect();
+            if items.is_empty() {
+                self.toast("Нет открытых страниц для сохранения");
+                return;
+            }
+            let id = self.collections.iter().filter_map(|c| c["id"].as_u64()).max().unwrap_or(0) + 1;
+            let name = if name.trim().is_empty() {
+                format!("Коллекция {id}")
+            } else {
+                name.trim().to_string()
+            };
+            let color = ACCENTS[(id as usize) % ACCENTS.len()];
+            self.collections
+                .push(json!({ "id": id, "name": name, "color": color, "items": items }));
+            self.save_collections();
+            self.toast("Коллекция сохранена");
+        } else if let Some(id) = msg.strip_prefix("addpage:").and_then(|s| s.parse::<u64>().ok()) {
+            let page = self
+                .active_tab()
+                .filter(|t| t.url.starts_with("http"))
+                .map(|t| (t.url.clone(), t.display_title()));
+            if let Some((url, title)) = page {
+                if let Some(c) = self.collections.iter_mut().find(|c| c["id"] == id) {
+                    if let Some(items) = c["items"].as_array_mut() {
+                        if !items.iter().any(|i| i["url"] == url.as_str()) {
+                            items.push(json!({ "url": url, "title": title }));
+                        }
+                    }
+                }
+                self.save_collections();
+                self.toast("Страница добавлена");
+            }
+        } else if let Some(id) = msg.strip_prefix("openall:").and_then(|s| s.parse::<u64>().ok()) {
+            let urls: Vec<String> = self
+                .collections
+                .iter()
+                .find(|c| c["id"] == id)
+                .and_then(|c| c["items"].as_array())
+                .map(|a| a.iter().filter_map(|i| i["url"].as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            self.hide_collections();
+            self.open_urls(&urls);
+            self.sync();
+            self.save_session();
+            return;
+        } else if let Some(rest) = msg.strip_prefix("open:") {
+            let mut it = rest.splitn(2, ':');
+            let id = it.next().and_then(|s| s.parse::<u64>().ok());
+            let idx = it.next().and_then(|s| s.parse::<usize>().ok());
+            if let (Some(id), Some(idx)) = (id, idx) {
+                let url = self
+                    .collections
+                    .iter()
+                    .find(|c| c["id"] == id)
+                    .and_then(|c| c["items"].get(idx))
+                    .and_then(|i| i["url"].as_str())
+                    .map(|s| s.to_string());
+                if let Some(u) = url {
+                    self.hide_collections();
+                    self.new_tab(&u);
+                    self.sync();
+                    self.save_session();
+                    return;
+                }
+            }
+        } else if let Some(rest) = msg.strip_prefix("delitem:") {
+            let mut it = rest.splitn(2, ':');
+            let id = it.next().and_then(|s| s.parse::<u64>().ok());
+            let idx = it.next().and_then(|s| s.parse::<usize>().ok());
+            if let (Some(id), Some(idx)) = (id, idx) {
+                if let Some(c) = self.collections.iter_mut().find(|c| c["id"] == id) {
+                    if let Some(items) = c["items"].as_array_mut() {
+                        if idx < items.len() {
+                            items.remove(idx);
+                        }
+                    }
+                }
+                self.save_collections();
+            }
+        } else if let Some(id) = msg.strip_prefix("delete:").and_then(|s| s.parse::<u64>().ok()) {
+            self.collections.retain(|c| c["id"] != id);
+            self.save_collections();
+        }
+        self.push_collections();
     }
 
     // ----- updates -----
@@ -1909,6 +2523,13 @@ impl App {
             "restart" => {
                 let _ = self.proxy.send_event(UserEvent::Restart);
             }
+            "sidebar" => {
+                let on = !self.side_on;
+                self.set_side(on);
+            }
+            "split" => self.toggle_split(),
+            "collections" => self.toggle_collections(),
+            "apps" => self.toggle_apps(),
             "extensions" => self.toggle_extensions(),
             "sleepnow" => self.sleep_now(),
             "mem" => {
@@ -1988,6 +2609,17 @@ fn main() -> wry::Result<()> {
     let ext_off: Vec<String> = db
         .get("ext_off")
         .map(|s| s.split('|').filter(|h| !h.is_empty()).map(|h| h.to_string()).collect())
+        .unwrap_or_default();
+
+    let side_on = on("sidebar");
+    let apps: Vec<Value> = db
+        .get("sidebar_apps")
+        .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(default_apps);
+    let collections: Vec<Value> = db
+        .get("collections")
+        .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
         .unwrap_or_default();
 
     // Network options are WebView2 start-up arguments: they must be fixed before the first webview exists.
@@ -2105,8 +2737,23 @@ fn main() -> wry::Result<()> {
         ext_restart: false,
         ext_busy: false,
         ext_synced: false,
+        side: None,
+        side_on,
+        apps,
+        app_views: HashMap::new(),
+        app_open: None,
+        apps_panel: None,
+        apps_closed_at: None,
+        collections,
+        col_panel: None,
+        col_closed_at: None,
+        split: None,
         db,
     };
+
+    if app.side_on {
+        app.create_side();
+    }
 
     // Restore the previous session (only the active tab is loaded right away).
     let urls = if saved_urls.is_empty() { vec![app.home.clone()] } else { saved_urls };
@@ -2122,6 +2769,7 @@ fn main() -> wry::Result<()> {
             loading: false,
             asleep: false,
             blocked: 0,
+            net_blocked: 0,
             last_active: Instant::now(),
         });
         if i == idx {
@@ -2295,7 +2943,7 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(UserEvent::Key(k)) => {
                 match k.as_str() {
                     "new" | "reopen" | "bookmark" | "settings" | "zen" | "reader" | "dlpanel" | "zoomin" | "zoomout"
-                    | "zoomreset" => app.run_command(&k),
+                    | "zoomreset" | "sidebar" | "split" => app.run_command(&k),
                     "close" => {
                         let id = app.active;
                         app.close_tab(id);
@@ -2340,6 +2988,7 @@ fn main() -> wry::Result<()> {
                     app.tabs[i].url = url;
                     app.tabs[i].title.clear();
                     app.tabs[i].blocked = 0;
+                    app.tabs[i].net_blocked = 0;
                 }
                 app.apply_zoom(id);
                 app.sync();
@@ -2355,12 +3004,48 @@ fn main() -> wry::Result<()> {
                 }
                 app.push_extensions();
             }
+            Event::UserEvent(UserEvent::Side(msg)) => {
+                if msg == "ready" {
+                    app.apply_look();
+                    app.push_side();
+                } else if let Some(id) = msg.strip_prefix("app:") {
+                    app.toggle_app(id);
+                } else if msg == "manage" {
+                    app.toggle_apps();
+                } else if msg == "collections" {
+                    app.toggle_collections();
+                } else if msg == "split" {
+                    app.toggle_split();
+                }
+            }
+            Event::UserEvent(UserEvent::Apps(msg)) => app.apps_action(&msg),
+            Event::UserEvent(UserEvent::Collections(msg)) => app.col_action(&msg),
+            Event::UserEvent(UserEvent::PaneFocus(id)) => {
+                if let Some((l, r)) = app.split {
+                    if (id == l || id == r) && id != app.active {
+                        app.touch_active();
+                        app.active = id;
+                        app.sync();
+                        app.save_session();
+                    }
+                }
+            }
             Event::UserEvent(UserEvent::Extensions(msg)) => app.ext_action(&msg),
+            Event::UserEvent(UserEvent::NetBlocked(id)) => {
+                if let Some(i) = app.tab_index(id) {
+                    app.tabs[i].net_blocked += 1;
+                    if id == app.active {
+                        let total = app.tabs[i].blocked + app.tabs[i].net_blocked;
+                        let _ = app.chrome.evaluate_script(&format!("setBlocked({total})"));
+                    }
+                }
+            }
             Event::UserEvent(UserEvent::AdCount(id, n)) => {
                 if let Some(i) = app.tab_index(id) {
                     app.tabs[i].blocked = n;
                     if id == app.active {
-                        let _ = app.chrome.evaluate_script(&format!("setBlocked({n})"));
+                        let total = n + app.tabs[i].net_blocked;
+                        let _ = app.chrome.evaluate_script(&format!("setBlocked({total})"));
                         app.push_extensions();
                     }
                 }

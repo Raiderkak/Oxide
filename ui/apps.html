@@ -1,0 +1,102 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  /*OXIDE_FONT*/
+  :root { --bg: #16161a; --text: #f2f2f5; --muted: #8e8e98; --accent: #8b7cf6; --w: 255,255,255;
+          --ease: cubic-bezier(.2,.8,.2,1); --spring: cubic-bezier(.34,1.56,.64,1); }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) { --bg: #fcfcfd; --text: #1b1b20; --muted: #6b6b76; --w: 0,0,0; }
+  }
+  :root[data-theme="light"] { --bg: #fcfcfd; --text: #1b1b20; --muted: #6b6b76; --w: 0,0,0; }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-font-smoothing: antialiased;
+      font-family: "Inter", "SF Pro Text", "Segoe UI Variable", system-ui, sans-serif; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+  body { display: flex; flex-direction: column; border: 1px solid rgba(var(--w), .1);
+         background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 10%, var(--bg)), var(--bg) 120px);
+         animation: pop .4s var(--spring); }
+  header { display: flex; align-items: center; height: 50px; padding: 0 20px; flex: none; }
+  header h1 { font-size: 15px; font-weight: 600; }
+  #scroll { flex: 1; overflow-y: auto; padding-bottom: 14px; scrollbar-width: thin; }
+  h2 { margin: 10px 20px 8px; font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+
+  .app { display: flex; align-items: center; gap: 12px; margin: 0 14px 8px; padding: 10px 12px; border-radius: 12px;
+         background: rgba(var(--w), .05); }
+  .dot { flex: none; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 10px; color: #fff;
+         font-weight: 700; background: var(--c); }
+  .info { flex: 1; min-width: 0; }
+  .name { font-size: 13px; font-weight: 600; }
+  .url { margin-top: 2px; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .rm { flex: none; width: 26px; height: 26px; display: grid; place-items: center; border: 0; border-radius: 8px;
+        background: transparent; color: var(--muted); cursor: pointer; transition: background .15s, color .15s; }
+  .rm:hover { background: rgba(255,80,80,.18); color: #ff6b6b; }
+  .rm svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+
+  .form { margin: 0 14px; display: flex; flex-direction: column; gap: 8px; }
+  .form input[type=text] { height: 34px; border: 0; outline: 0; border-radius: 10px; padding: 0 12px; color: var(--text);
+                           font-size: 12.5px; background: rgba(var(--w), .08); user-select: text; transition: box-shadow .2s; }
+  .form input[type=text]:focus { box-shadow: 0 0 0 1.5px var(--accent); }
+  .check { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); cursor: pointer; }
+  .check input { accent-color: var(--accent); }
+  .btns { display: flex; gap: 8px; }
+  .btn { height: 34px; padding: 0 14px; border: 0; border-radius: 10px; background: var(--accent); color: #fff;
+         font-size: 12.5px; font-weight: 600; cursor: pointer; transition: filter .15s, transform .3s var(--spring); }
+  .btn:hover { filter: brightness(1.1); } .btn:active { transform: scale(.95); }
+  .btn.ghost { background: rgba(var(--w), .1); color: var(--text); }
+  .note { margin: 10px 20px 0; font-size: 11.5px; line-height: 1.5; color: var(--muted); }
+
+  @keyframes pop { from { opacity: 0; transform: translateY(-8px) scale(.96); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition-duration: .01ms !important; } }
+</style></head><body>
+  <header><h1>Приложения боковой панели</h1></header>
+  <div id="scroll">
+    <div id="list"></div>
+    <h2>Добавить своё</h2>
+    <div class="form">
+      <input type="text" id="name" placeholder="Название, например Spotify" spellcheck="false">
+      <input type="text" id="url" placeholder="Адрес, например open.spotify.com" spellcheck="false">
+      <label class="check"><input type="checkbox" id="mobile"> Мобильная версия сайта (лучше для узкой панели)</label>
+      <div class="btns">
+        <button class="btn" id="add">Добавить</button>
+        <button class="btn ghost" id="reset">Вернуть стандартные</button>
+      </div>
+    </div>
+    <div class="note">Приложение открывается узкой панелью слева рядом со страницей. Вход в аккаунт сохраняется.</div>
+  </div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    $('add').addEventListener('click', () => {
+      const name = $('name').value.trim(), url = $('url').value.trim();
+      if (!name || !url) return;
+      ipc.postMessage('add:' + JSON.stringify({ name, url, mobile: $('mobile').checked }));
+      $('name').value = ''; $('url').value = ''; $('mobile').checked = false;
+    });
+    $('reset').addEventListener('click', () => ipc.postMessage('reset'));
+
+    function setState(s) {
+      const list = $('list');
+      list.innerHTML = '';
+      for (const a of s.apps) {
+        const el = document.createElement('div');
+        el.className = 'app';
+        el.style.setProperty('--c', a.color || '#8b7cf6');
+        el.innerHTML = '<div class="dot"></div><div class="info"><div class="name"></div><div class="url"></div></div>' +
+                       '<button class="rm" title="Убрать"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>';
+        el.querySelector('.dot').textContent = (a.name || '?')[0].toUpperCase();
+        el.querySelector('.name').textContent = a.name;
+        el.querySelector('.url').textContent = a.url;
+        el.querySelector('.rm').onclick = () => ipc.postMessage('remove:' + a.id);
+        list.append(el);
+      }
+    }
+    function setTheme(t) {
+      if (t === 'auto') document.documentElement.removeAttribute('data-theme');
+      else document.documentElement.setAttribute('data-theme', t);
+    }
+    function setAccent(c) { document.documentElement.style.setProperty('--accent', c); }
+
+    window.addEventListener('keydown', e => { if (e.key === 'Escape') ipc.postMessage('close'); });
+    window.addEventListener('blur', () => ipc.postMessage('close'));
+    ipc.postMessage('ready');
+  </script>
+</body></html>

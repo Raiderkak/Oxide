@@ -16,6 +16,9 @@ jobs:
     env:
       # Tells the app which repository to check for updates.
       OXIDE_REPO: ${{ github.repository }}
+      # Optional: signing happens only when these repository secrets exist.
+      SIGN_PFX: ${{ secrets.SIGN_PFX_BASE64 }}
+      SIGN_PASSWORD: ${{ secrets.SIGN_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
 
@@ -30,18 +33,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # Chrome-extension support talks to WebView2 directly. If that part fails to compile,
-      # the build falls back to a version without it, so a release is still produced.
-      - name: Build (with Chrome extensions)
-        id: build_ext
-        continue-on-error: true
-        run: cargo build --release --features chrome-ext
-
-      - name: Build (fallback without Chrome extensions)
-        if: steps.build_ext.outcome == 'failure'
+      # The optional features talk to WebView2 directly. If one fails to compile,
+      # the build falls back to the next set, so a release is still produced.
+      - name: Build
+        shell: bash
         run: |
-          echo "::warning::The chrome-ext feature failed to compile; building without it."
-          cargo build --release
+          for FEATURES in "chrome-ext,netblock" "netblock" "chrome-ext" ""; do
+            if cargo build --release --features "$FEATURES"; then
+              echo "Built with features: $FEATURES"
+              exit 0
+            fi
+            echo "::warning::Build failed with features: $FEATURES"
+          done
+          exit 1
+
+      - name: Sign the program
+        if: env.SIGN_PFX != ''
+        shell: pwsh
+        run: |
+          [IO.File]::WriteAllBytes("cert.pfx", [Convert]::FromBase64String($env:SIGN_PFX))
+          $tool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1).FullName
+          & $tool sign /f cert.pfx /p $env:SIGN_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 (Resolve-Path "target/release/oxide.exe").Path
+          $code = $LASTEXITCODE
+          Remove-Item cert.pfx
+          exit $code
 
       - uses: actions/upload-artifact@v4
         with:
@@ -57,6 +72,17 @@ jobs:
         run: |
           $ver = if ("${{ github.ref }}" -like "refs/tags/v*") { "${{ github.ref_name }}".TrimStart('v') } else { "0.0.0-dev" }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$ver" installer\oxide.iss
+
+      - name: Sign the installer
+        if: env.SIGN_PFX != ''
+        shell: pwsh
+        run: |
+          [IO.File]::WriteAllBytes("cert.pfx", [Convert]::FromBase64String($env:SIGN_PFX))
+          $tool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1).FullName
+          & $tool sign /f cert.pfx /p $env:SIGN_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 (Resolve-Path "installer/output/Oxide-Setup-*.exe").Path
+          $code = $LASTEXITCODE
+          Remove-Item cert.pfx
+          exit $code
 
       - uses: actions/upload-artifact@v4
         with:
