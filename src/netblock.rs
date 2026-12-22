@@ -91,7 +91,7 @@ fn is_ad(host: &str) -> bool {
 /// Turns on the password manager and form autofill built into the engine.
 pub fn enable_passwords(view: &wry::WebView) -> windows::core::Result<()> {
     unsafe {
-        let settings = view.webview().Settings()?.cast::<ICoreWebView2Settings4>()?;
+        let settings = view.controller().CoreWebView2()?.Settings()?.cast::<ICoreWebView2Settings4>()?;
         settings.SetIsPasswordAutosaveEnabled(true)?;
         settings.SetIsGeneralAutofillEnabled(true)?;
     }
@@ -105,7 +105,7 @@ pub fn attach(
     on_block: Box<dyn Fn()>,
 ) -> windows::core::Result<()> {
     unsafe {
-        let core = view.webview();
+        let core = view.controller().CoreWebView2()?;
         let env = core.cast::<ICoreWebView2_2>()?.Environment()?;
         core.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {

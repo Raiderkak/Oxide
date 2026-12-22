@@ -13,7 +13,8 @@ use wry::WebViewExtWindows;
 /// Makes the profile contain exactly the given extensions: removes what is installed, adds the enabled ones.
 pub fn sync(view: &wry::WebView, enabled: Vec<PathBuf>) {
     unsafe {
-        let Ok(core13) = view.webview().cast::<ICoreWebView2_13>() else { return };
+        let Ok(core) = (unsafe { view.controller().CoreWebView2() }) else { return };
+        let Ok(core13) = core.cast::<ICoreWebView2_13>() else { return };
         let Ok(profile) = core13.Profile() else { return };
         let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() else { return };
         let adder = p7.clone();
