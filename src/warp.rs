@@ -37,6 +37,20 @@ pub fn start() -> Result<(), String> {
     Ok(())
 }
 
+/// Starts the saved config and checks it; makes a new one only if there is none yet.
+pub fn connect() -> Result<(), String> {
+    if !dir().join("warp.conf").exists() {
+        return regenerate();
+    }
+    start()?;
+    std::thread::sleep(Duration::from_millis(1500));
+    if works() {
+        return Ok(());
+    }
+    stop();
+    Err("сохранённый конфиг не подключается, сгенерируйте новый".into())
+}
+
 fn random<const N: usize>() -> Result<[u8; N], String> {
     let mut b = [0u8; N];
     getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;

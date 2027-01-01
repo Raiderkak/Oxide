@@ -25,58 +25,46 @@ impl App {
             "bypassProxy": self.bypass_proxy,
             "bypassHosts": self.bypass_hosts,
             "bypassDirty": self.bypass_dirty,
+            "warpOn": self.db.get("warp").as_deref() == Some("1") && self.bypass_proxy == "socks5://127.0.0.1:25344",
+            "warpBusy": self.warp_busy,
             "update": self.update_version,
             "status": self.update_status,
         })
     }
 
+    /// The page of the settings tab, if it is open and awake.
+    pub(crate) fn settings_view(&self) -> Option<&WebView> {
+        self.tabs.iter().find(|t| t.url == SETTINGS_URL).and_then(|t| t.view.as_ref())
+    }
+
     pub(crate) fn push_settings(&self) {
-        if let Some(p) = &self.settings {
+        if let Some(p) = self.settings_view() {
             let _ = p.evaluate_script(&format!("setState({})", self.settings_state()));
         }
     }
 
-    pub(crate) fn toggle_settings(&mut self) {
-        if self.settings.is_some() {
-            self.hide_settings();
-            return;
-        }
-        // A click on the gear first blurs (and closes) the panel: do not reopen it right away.
-        if let Some(t) = self.settings_closed_at {
-            if t.elapsed() < Duration::from_millis(300) {
-                return;
-            }
-        }
-        self.hide_palette();
-        self.hide_downloads();
-        self.hide_extensions();
-        self.hide_sugg();
-        self.hide_apps();
-        self.hide_collections();
+    /// The settings tab is an ordinary tab with a local page; it is built like any other tab view.
+    pub(crate) fn open_settings_view(&self, bounds: Rect) -> Option<WebView> {
         let p = self.proxy.clone();
-        let bounds = self.settings_rect();
-        self.settings = new_builder()
+        new_builder()
             .with_bounds(bounds)
             .with_background_color(BG)
+            .with_initialization_script(&hotkeys())
             .with_html(ui_html(SETTINGS_HTML))
+            // Web pages must never get this message channel.
+            .with_navigation_handler(|u| u.starts_with("data:") || u.starts_with("about:"))
             .with_ipc_handler(move |req| {
-                let _ = p.send_event(UserEvent::Settings(req.body().to_string()));
+                let body = req.body().to_string();
+                if let Some(k) = hotkey(&body) {
+                    if hotkey_ok(k) {
+                        let _ = p.send_event(UserEvent::Key(k.to_string()));
+                    }
+                } else {
+                    let _ = p.send_event(UserEvent::Settings(body));
+                }
             })
             .build_as_child(&self.window)
-            .ok();
-    }
-
-    pub(crate) fn hide_settings(&mut self) {
-        if self.on_settings_tab() {
-            return;
-        }
-        if self.settings.take().is_some() {
-            self.settings_closed_at = Some(Instant::now());
-            self.apply_pending();
-            if let Some(v) = self.active_tab().and_then(|t| t.view.as_ref()) {
-                let _ = v.focus();
-            }
-        }
+            .ok()
     }
 
     pub(crate) fn set_setting(&mut self, key: &str, value: &str) {

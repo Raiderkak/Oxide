@@ -64,6 +64,12 @@
                  transition: box-shadow .2s; }
   .field input:focus { box-shadow: 0 0 0 1.5px var(--accent); }
 
+  #find { flex: 0 1 320px; min-width: 0; height: 34px; padding: 0 12px; border: 0; outline: 0; border-radius: 10px;
+          background: rgba(var(--w), .08); color: var(--text); font-size: 13px; user-select: text; }
+  select { height: 32px; padding: 0 10px; border: 0; border-radius: 9px; background: var(--bg); color: var(--text);
+           box-shadow: inset 0 0 0 1px rgba(var(--w), .16); font-size: 12.5px; }
+  .btn:disabled { opacity: .45; cursor: default; }
+
   .ver { font-size: 13.5px; font-weight: 600; }
   .status { margin-top: 2px; font-size: 12px; color: var(--muted); min-height: 16px; }
 
@@ -73,7 +79,7 @@
   <div class="panel">
     <header>
       <h1>Настройки</h1>
-      <input id="find" type="search" placeholder="Поиск по настройкам" style="width:100%;box-sizing:border-box;margin:8px 0;padding:8px 12px;border-radius:10px;border:1px solid #8886;background:transparent;color:inherit">
+      <input id="find" type="search" placeholder="Поиск по настройкам" >
       <button class="close" onclick="ipc.postMessage('act:close')"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     </header>
 
@@ -93,7 +99,7 @@
       <div class="row"><span class="lbl">Боковая панель с приложениями</span><button class="sw" id="sidebar"></button></div>
 
       <h2>Загрузки</h2>
-      <div class="row"><span class="lbl">Файлы и история</span><button id="openDl">Открыть</button></div>
+      <div class="row"><span class="lbl">Файлы и история</span><button class="btn" id="openDl">Открыть</button></div>
 
       <h2>Поиск</h2>
       <div class="row"><span class="lbl">Поисковая система</span>
@@ -122,9 +128,14 @@
         <option value="safari">Safari</option><option value="android">Android</option><option value="iphone">iPhone</option>
       </select></div>
 
-      <h2>Сеть и обход блокировок</h2>
-      <div class="row"><span class="lbl">WARP + AmneziaWG</span>
-        <button onclick="ipc.postMessage('act:warp')">Подключить / новый конфиг</button></div>
+      <h2>WARP</h2>
+      <div class="row"><span class="lbl">WARP + AmneziaWG</span><span class="status" id="warpState"></span></div>
+      <div class="row"><span class="lbl">Подключение<br><span class="status">По сохранённому конфигу</span></span>
+        <button class="btn primary" id="warpToggle">Подключить</button></div>
+      <div class="row"><span class="lbl">Конфиг<br><span class="status">Новый ключ и подбор маскировки, до минуты</span></span>
+        <button class="btn" id="warpNew" onclick="ipc.postMessage('act:warpnew')">Сгенерировать новый</button></div>
+
+      <h2>Обход блокировок</h2>
       <div class="row"><span class="lbl">Обход блокировок</span>
         <div class="seg" id="bypass">
           <button data-v="off">Выкл</button><button data-v="list">Список</button><button data-v="all">Все сайты</button>
@@ -140,8 +151,8 @@
           <button data-v="0">Выкл</button><button data-v="5">5 мин</button><button data-v="15">15 мин</button><button data-v="30">30 мин</button>
         </div></div>
       <div class="row"><span class="lbl" id="mem">Память: …</span>
-        <div class="seg" style="gap:4px"><button onclick="ipc.postMessage('act:mem')">Обновить</button>
-          <button onclick="ipc.postMessage('act:sleepnow')">Освободить</button></div></div>
+        <div class="btns" style="margin:0"><button class="btn" onclick="ipc.postMessage('act:mem')">Обновить</button>
+          <button class="btn" onclick="ipc.postMessage('act:sleepnow')">Освободить</button></div></div>
 
       <h2>Обновления</h2>
       <div class="ver" id="ver"></div>
@@ -166,7 +177,8 @@
       });
     }
     $('ua').addEventListener('change', () => send('ua', $('ua').value));
-    $('openDl').addEventListener('click', () => { ipc.postMessage('act:dlpanel'); ipc.postMessage('close'); });
+    $('openDl').addEventListener('click', () => { ipc.postMessage('act:dlpanel'); });
+    $('warpToggle').addEventListener('click', () => ipc.postMessage('act:' + ($('warpToggle').dataset.on ? 'warpoff' : 'warpon')));
     // home page mode
     $('homeMode').addEventListener('click', e => {
       const b = e.target.closest('button'); if (!b) return;
@@ -207,6 +219,10 @@
       $('doUpdate').style.display = (s.update || s.updateReady) ? '' : 'none';
       $('doUpdate').textContent = s.updateReady ? 'Перезапустить и обновить' : 'Обновить и перезапустить';
       markSeg('bypass', s.bypass);
+      $('warpState').textContent = s.warpBusy ? 'Подключаю…' : s.warpOn ? 'Включён' : 'Выключен';
+      $('warpToggle').textContent = s.warpOn ? 'Отключить' : 'Подключить';
+      $('warpToggle').dataset.on = s.warpOn ? '1' : '';
+      $('warpToggle').disabled = $('warpNew').disabled = !!s.warpBusy;
       if (document.activeElement !== $('bpProxy')) $('bpProxy').value = s.bypassProxy || '';
       if (document.activeElement !== $('bpHosts')) $('bpHosts').value = s.bypassHosts || '';
       $('bpApply').style.display = s.bypassDirty ? '' : 'none';
@@ -220,8 +236,6 @@
 
     function openPanel() { document.body.classList.remove('open'); void document.body.offsetWidth; document.body.classList.add('open'); }
 
-    window.addEventListener('keydown', e => { if (e.key === 'Escape') ipc.postMessage('close'); });
-    window.addEventListener('blur', () => ipc.postMessage('close'));
     openPanel();
     ipc.postMessage('ready');
   </script>

@@ -47,14 +47,6 @@ impl App {
         rect((w - pw) / 2.0, b + ch + 36.0, pw, ph)
     }
 
-    pub(crate) fn settings_rect(&self) -> Rect {
-        let (w, h) = self.size();
-        let (b, ch) = (self.border(), self.chrome_h());
-        let sw = (w - b * 2.0).max(300.0);
-        let sh = (h - 2.0 * b - ch).max(240.0);
-        rect(b, b + ch, sw, sh)
-    }
-
     pub(crate) fn toast_rect(&self) -> Rect {
         let (w, h) = self.size();
         let b = self.border();

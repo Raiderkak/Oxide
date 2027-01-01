@@ -41,7 +41,6 @@ impl App {
             }
         }
         self.hide_palette();
-        self.hide_settings();
         self.hide_extensions();
         self.hide_sugg();
         self.hide_apps();

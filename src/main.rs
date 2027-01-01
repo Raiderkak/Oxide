@@ -53,7 +53,6 @@ use wry::WebViewBuilderExtWindows;
 const BORDER: f64 = 3.0;
 /// Tab strip (40) + floating toolbar card (52).
 const CHROME_H: f64 = 92.0;
-const SETTINGS_W: f64 = 380.0;
 const PALETTE_W: f64 = 600.0;
 const PALETTE_H: f64 = 400.0;
 const BG: (u8, u8, u8, u8) = (14, 14, 16, 255);
@@ -851,10 +850,8 @@ struct App {
     proxy: EventLoopProxy<UserEvent>,
     chrome: WebView,
     palette: Option<WebView>,
-    settings: Option<WebView>,
     toast_view: RefCell<Option<WebView>>,
     toast_gen: Cell<u64>,
-    settings_closed_at: Option<Instant>,
     sugg: Option<WebView>,
     sugg_items: Vec<Value>,
     sugg_sel: usize,
@@ -869,6 +866,8 @@ struct App {
     extensions_closed_at: Option<Instant>,
     adblock_off: Vec<String>,
     sleep_minutes: u32,
+    /// A WARP connection attempt is running.
+    warp_busy: bool,
     pending_refresh: bool,
     mem_text: String,
     tabs: Vec<Tab>,
@@ -1055,9 +1054,6 @@ impl App {
         if let Some(p) = &self.palette {
             let _ = p.set_bounds(self.palette_rect());
         }
-        if let Some(p) = &self.settings {
-            let _ = p.set_bounds(self.settings_rect());
-        }
         if let Some(p) = &self.downloads {
             let _ = p.set_bounds(self.downloads_rect());
         }
@@ -1104,6 +1100,16 @@ impl App {
         self.tabs.iter().find(|t| t.id == self.active)
     }
 
+    #[cfg(feature = "warp")]
+    fn warp_off(&mut self) {
+        warp::stop();
+        self.db.set("warp", "0");
+        if self.bypass_proxy == warp::PROXY {
+            self.set_setting("bypassproxy", "");
+        }
+        self.push_settings();
+    }
+
     fn on_settings_tab(&self) -> bool {
         self.active_tab().is_some_and(|t| t.url == SETTINGS_URL)
     }
@@ -1116,16 +1122,8 @@ impl App {
         self.sync();
     }
 
-    /// Keeps the settings panel and the small video window in step with the active tab.
+    /// Keeps the small video window in step with the active tab.
     fn overlays(&mut self) {
-        if self.on_settings_tab() {
-            if self.settings.is_none() {
-                self.settings_closed_at = None;
-                self.toggle_settings();
-            }
-        } else if self.settings.is_some() {
-            self.hide_settings();
-        }
         let Some(id) = extras_mini() else { return };
         let bounds = match self.tab_index(id) {
             Some(i) if id != self.active => {
@@ -1157,11 +1155,19 @@ impl App {
 
     fn ensure_view(&mut self, id: usize) {
         let Some(i) = self.tab_index(id) else { return };
-        // The settings tab has no page of its own: the settings panel is drawn over it.
-        if self.tabs[i].view.is_some() || self.tabs[i].url == SETTINGS_URL {
+        if self.tabs[i].view.is_some() {
             return;
         }
         let bounds = self.rect_for_tab(id);
+        if self.tabs[i].url == SETTINGS_URL {
+            self.tabs[i].view = self.open_settings_view(bounds);
+            self.tabs[i].asleep = false;
+            self.tabs[i].last_active = Instant::now();
+            if self.tabs[i].view.is_none() {
+                self.toast("Не удалось открыть настройки");
+            }
+            return;
+        }
         let url = self.tabs[i].url.clone();
         let start = if url == START_URL {
             json!({
@@ -1236,6 +1242,7 @@ impl App {
         self.active = id;
         self.ensure_view(id);
         self.show_active();
+        self.apply_pending();
     }
 
     fn close_tab(&mut self, id: usize) {
@@ -1263,6 +1270,7 @@ impl App {
             let a = self.active;
             self.ensure_view(a);
             self.show_active();
+            self.apply_pending();
         }
     }
 
@@ -1287,6 +1295,7 @@ impl App {
             self.ensure_view(id);
             self.show_active();
             self.relayout();
+            self.apply_pending();
         }
     }
 
@@ -1302,7 +1311,7 @@ impl App {
     }
 
     fn navigate_url(&mut self, url: &str) {
-        let loaded = match self.active_tab().and_then(|t| t.view.as_ref()) {
+        let loaded = match self.active_tab().filter(|t| t.url != SETTINGS_URL).and_then(|t| t.view.as_ref()) {
             Some(v) => {
                 let _ = v.load_url(url);
                 true
@@ -1363,7 +1372,7 @@ impl App {
         if let Some(p) = &self.palette {
             let _ = p.evaluate_script(js);
         }
-        if let Some(p) = &self.settings {
+        if let Some(p) = self.settings_view() {
             let _ = p.evaluate_script(js);
         }
         if let Some(p) = &self.downloads {
@@ -1411,7 +1420,7 @@ impl App {
     #[cfg(any(feature = "chrome-ext", feature = "netblock"))]
     fn round_popups(&self) {
         let toast = self.toast_view.borrow();
-        [&self.palette, &self.settings, &self.sugg, &self.downloads, &self.extensions, &self.apps_panel, &self.col_panel, &*toast]
+        [&self.palette, &self.sugg, &self.downloads, &self.extensions, &self.apps_panel, &self.col_panel, &*toast]
             .into_iter()
             .flatten()
             .for_each(extras::round);
@@ -1469,7 +1478,6 @@ impl App {
         if self.palette.is_some() {
             return;
         }
-        self.hide_settings();
         self.hide_downloads();
         self.hide_extensions();
         self.hide_sugg();
@@ -1783,7 +1791,7 @@ impl App {
     }
 
     fn apply_pending(&mut self) {
-        if self.pending_refresh && self.settings.is_none() && self.extensions.is_none() {
+        if self.pending_refresh && !self.on_settings_tab() && self.extensions.is_none() {
             self.pending_refresh = false;
             self.refresh_tabs();
         }
@@ -2018,7 +2026,6 @@ impl App {
             }
         }
         self.hide_palette();
-        self.hide_settings();
         self.hide_downloads();
         self.hide_extensions();
         self.hide_collections();
@@ -2130,7 +2137,6 @@ impl App {
             }
         }
         self.hide_palette();
-        self.hide_settings();
         self.hide_downloads();
         self.hide_extensions();
         self.hide_apps();
@@ -2338,17 +2344,31 @@ impl App {
                     self.set_setting("bypass", "off");
                 }
             }
-            "warp" => {
+            "warp" | "warpnew" | "warpon" => {
                 #[cfg(feature = "warp")]
                 {
-                    self.toast("Подбираю конфиг WARP, это до минуты…");
+                    if self.warp_busy {
+                        return;
+                    }
+                    self.warp_busy = true;
+                    let reuse = cmd == "warpon";
+                    self.toast(if reuse { "Подключаю WARP…" } else { "Подбираю конфиг WARP, это до минуты…" });
+                    self.push_settings();
                     let p = self.proxy.clone();
                     std::thread::spawn(move || {
-                        let _ = p.send_event(UserEvent::WarpDone(warp::regenerate()));
+                        let res = if reuse { warp::connect() } else { warp::regenerate() };
+                        let _ = p.send_event(UserEvent::WarpDone(res));
                     });
                 }
                 #[cfg(not(feature = "warp"))]
                 self.toast("В этой сборке нет WARP");
+            }
+            "warpoff" => {
+                #[cfg(feature = "warp")]
+                if !self.warp_busy {
+                    self.warp_off();
+                    self.toast("WARP отключён");
+                }
             }
             "downloads" => {
                 let _ = std::process::Command::new("explorer").arg(downloads_dir()).spawn();
@@ -2633,10 +2653,8 @@ fn main() -> wry::Result<()> {
         proxy,
         chrome,
         palette: None,
-        settings: None,
         toast_view: RefCell::new(None),
         toast_gen: Cell::new(0),
-        settings_closed_at: None,
         sugg: None,
         sugg_items: Vec::new(),
         sugg_sel: 0,
@@ -2650,6 +2668,7 @@ fn main() -> wry::Result<()> {
         extensions_closed_at: None,
         adblock_off,
         sleep_minutes,
+        warp_busy: false,
         pending_refresh: false,
         mem_text: String::new(),
         tabs: Vec::new(),
@@ -2927,8 +2946,6 @@ fn main() -> wry::Result<()> {
                 } else if let Some(c) = msg.strip_prefix("act:") {
                     app.run_command(c);
                     app.sync();
-                } else if msg == "close" {
-                    app.hide_settings();
                 } else if msg == "ready" {
                     app.apply_look();
                     app.push_settings();
@@ -3109,6 +3126,7 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(UserEvent::WarpDone(res)) => match res {
                 Ok(()) => {
+                    app.warp_busy = false;
                     #[cfg(feature = "warp")]
                     {
                         let restart = false;
@@ -3118,10 +3136,17 @@ fn main() -> wry::Result<()> {
                             app.set_setting("bypass", "list");
                         }
                         app.bypass_dirty = restart;
-                        app.toast(if restart { "WARP подключён. Перезапустите Oxide" } else { "Новый конфиг работает" });
+                        app.push_settings();
+                        app.toast(if restart { "WARP подключён. Перезапустите Oxide" } else { "WARP подключён" });
                     }
                 }
-                Err(e) => app.toast(&format!("WARP: {e}")),
+                Err(e) => {
+                    app.warp_busy = false;
+                    // The client is stopped: do not leave sites pointed at a dead proxy.
+                    #[cfg(feature = "warp")]
+                    app.warp_off();
+                    app.toast(&format!("WARP: {e}"));
+                }
             },
             Event::UserEvent(UserEvent::DlStart(url, path)) => {
                 let name = std::path::Path::new(&path)

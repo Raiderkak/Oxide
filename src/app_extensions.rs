@@ -18,7 +18,6 @@ impl App {
             }
         }
         self.hide_palette();
-        self.hide_settings();
         self.hide_downloads();
         self.hide_sugg();
         self.hide_apps();
