@@ -13,6 +13,9 @@ fn now() -> i64 {
 }
 
 pub fn data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("OXIDE_PRIVATE_DIR") {
+        return PathBuf::from(dir);
+    }
     let base = std::env::var("APPDATA")
         .or_else(|_| std::env::var("HOME"))
         .map(PathBuf::from)
@@ -95,6 +98,15 @@ impl Db {
     }
 
     // ---- bookmarks ----
+    pub fn add_bookmark(&self, url: &str, title: &str) -> bool {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO bookmarks(url, title, added) VALUES(?1, ?2, strftime('%s','now'))",
+                params![url, title],
+            )
+            .is_ok_and(|n| n > 0)
+    }
+
     pub fn is_bookmarked(&self, url: &str) -> bool {
         self.conn
             .query_row(
@@ -125,6 +137,20 @@ impl Db {
     }
 
     // ---- search over bookmarks and history ----
+    pub fn recent(&self, limit: usize) -> Vec<Value> {
+        let mut out = Vec::new();
+        if let Ok(mut st) = self.conn.prepare("SELECT url, title FROM history ORDER BY last DESC LIMIT ?1") {
+            if let Ok(rows) = st.query_map(params![limit as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default()))
+            }) {
+                for (url, title) in rows.flatten() {
+                    out.push(json!({ "url": url, "title": title }));
+                }
+            }
+        }
+        out
+    }
+
     pub fn search(&self, q: &str, limit: usize) -> Vec<Value> {
         let pat = format!("%{}%", q.trim());
         let mut out = Vec::new();

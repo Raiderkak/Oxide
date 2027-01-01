@@ -16,6 +16,8 @@ jobs:
     env:
       # Tells the app which repository to check for updates.
       OXIDE_REPO: ${{ github.repository }}
+      # Pin the WARP client to a reviewed commit with this repository variable.
+      WARP_REF: ${{ vars.WARP_REF }}
       # Optional: signing happens only when these repository secrets exist.
       SIGN_PFX: ${{ secrets.SIGN_PFX_BASE64 }}
       SIGN_PASSWORD: ${{ secrets.SIGN_PASSWORD }}
@@ -38,9 +40,24 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          for FEATURES in "chrome-ext,netblock" "netblock" "chrome-ext" ""; do
+          SETS=("chrome-ext,netblock" "netblock" "chrome-ext" "")
+          # The WARP client is built from source and embedded; skipped if that fails.
+          if git clone --depth 1 https://github.com/artem-russkikh/wireproxy-awg /tmp/wp \
+             && { [ -z "$WARP_REF" ] || (cd /tmp/wp && git fetch --depth 1 origin "$WARP_REF" && git checkout FETCH_HEAD); } \
+             && echo "WARP client commit: $(git -C /tmp/wp rev-parse HEAD)" \
+             && (cd /tmp/wp && CGO_ENABLED=0 go build -ldflags "-s -w" -o "$GITHUB_WORKSPACE/assets/wireproxy.exe" ./cmd/wireproxy); then
+            SETS=("chrome-ext,netblock,warp" "${SETS[@]}")
+          else
+            echo "::warning::WARP client was not built"
+          fi
+          for FEATURES in "${SETS[@]}"; do
             if cargo build --release --features "$FEATURES"; then
               echo "Built with features: $FEATURES"
+              # Never release a version with something missing.
+              if [[ "$GITHUB_REF" == refs/tags/* && "$FEATURES" != "chrome-ext,netblock,warp" ]]; then
+                echo "::error::Release stopped: not all features were built"
+                exit 1
+              fi
               exit 0
             fi
             echo "::warning::Build failed with features: $FEATURES"
@@ -94,6 +111,18 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: Compress-Archive -Path target/release/oxide.exe -DestinationPath "oxide-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip"
+
+      - name: Sign the update archive
+        if: startsWith(github.ref, 'refs/tags/v') && hashFiles('assets/update.pub') != ''
+        shell: bash
+        env:
+          KEY: ${{ secrets.ZIPSIGN_KEY_BASE64 }}
+        run: |
+          [ -n "$KEY" ] || { echo "::error::assets/update.pub exists but the ZIPSIGN_KEY_BASE64 secret is missing"; exit 1; }
+          cargo install zipsign --version '~0.1' --locked
+          echo "$KEY" | base64 -d > update.key
+          zipsign sign zip "oxide-${GITHUB_REF_NAME}-x86_64-pc-windows-msvc.zip" update.key
+          rm update.key
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')

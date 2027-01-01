@@ -5,8 +5,22 @@ mod db;
 #[cfg(feature = "chrome-ext")]
 mod ext_host;
 mod exts;
+mod app_downloads;
+mod app_settings;
+mod app_extensions;
+mod app_layout;
+#[cfg(any(feature = "chrome-ext", feature = "netblock"))]
+mod extras;
+#[cfg(feature = "warp")]
+mod warp;
 #[cfg(feature = "netblock")]
 mod netblock;
+mod agent;
+mod ai;
+mod private;
+mod vtabs;
+#[cfg(any(feature = "chrome-ext", feature = "netblock"))]
+mod preview;
 mod updater;
 
 use db::Db;
@@ -46,6 +60,7 @@ const BG: (u8, u8, u8, u8) = (14, 14, 16, 255);
 
 // Internal address of the built-in start page (rendered from ui/start.html).
 const START_URL: &str = "oxide://start";
+const SETTINGS_URL: &str = "oxide://settings";
 const DEFAULT_HOME: &str = START_URL;
 
 const START_HTML: &str = include_str!("../ui/start.html");
@@ -80,9 +95,31 @@ const ZOOM_STEPS: &[f64] = &[0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0
 
 // Injected into every page: keyboard focus lives inside webviews,
 // so the window itself never sees these key presses.
+/// Random per run; only our own scripts know it.
+fn hk_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let part = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+        format!("{:016x}{:016x}", part(), part())
+    })
+}
+
+fn hotkeys() -> String {
+    HOTKEYS_JS.replace("TOKEN", hk_token())
+}
+
+fn hotkey(body: &str) -> Option<&str> {
+    body.strip_prefix("hk:")?.strip_prefix(hk_token())?.strip_prefix(':')
+}
+
 const HOTKEYS_JS: &str = r#"
+(() => {
+// Taken before any page script runs, so a page can neither read the token nor intercept it.
+const post = window.ipc.postMessage.bind(window.ipc);
+const send = (k) => post('hk:TOKEN:' + k);
 window.addEventListener('keydown', e => {
-  if (!e.ctrlKey || e.altKey) return;
+  if (!e.isTrusted || !e.ctrlKey || e.altKey) return;
   const k = e.key.toLowerCase();
   if (k === 'f' && !e.shiftKey) {
     e.preventDefault();
@@ -99,19 +136,20 @@ window.addEventListener('keydown', e => {
   else if (k === '-') a = 'zoomout';
   else if (k === '0') a = 'zoomreset';
   else a = { w: 'close', l: 'focus', r: 'reload', k: 'palette', d: 'bookmark', j: 'dlpanel', ',': 'settings', '\\': 'split' }[k];
-  if (a) { e.preventDefault(); window.ipc.postMessage('hk:' + a); }
+  if (a) { e.preventDefault(); send(a); }
 }, true);
 window.addEventListener('wheel', e => {
-  if (!e.ctrlKey) return;
+  if (!e.isTrusted || !e.ctrlKey) return;
   e.preventDefault();
-  window.ipc.postMessage('hk:' + (e.deltaY < 0 ? 'zoomin' : 'zoomout'));
+  send(e.deltaY < 0 ? 'zoomin' : 'zoomout');
 }, { passive: false, capture: true });
 // tells the browser which pane (split view) the user is working in
 (() => {
   let last = 0;
-  const ping = () => { const t = Date.now(); if (t - last > 400) { last = t; window.ipc.postMessage('hk:pane'); } };
+  const ping = () => { const t = Date.now(); if (t - last > 400) { last = t; send('pane'); } };
   window.addEventListener('focus', ping);
   window.addEventListener('mousedown', ping, true);
+})();
 })();
 "#;
 
@@ -311,6 +349,13 @@ const COMMANDS: &[(&str, &str)] = &[
     ("find", "Найти на странице (Ctrl+F)"),
     ("dlpanel", "Загрузки (Ctrl+J)"),
     ("zoomreset", "Масштаб: сбросить (Ctrl+0)"),
+    ("shot", "Снимок всей страницы"),
+    ("private", "Приватное окно"),
+    ("translate", "Перевести страницу на русский"),
+    ("import", "Импорт закладок из Chrome и Edge"),
+    ("vtabs", "Вертикальные вкладки: показать или скрыть"),
+    ("ai", "ИИ-помощник"),
+    ("wipe", "Очистить следы: история, cookie, кэш"),
     ("reader", "Режим чтения"),
     ("zen", "Режим фокуса (Ctrl+Shift+F)"),
     ("adblock", "Блокировка рекламы: вкл или выкл"),
@@ -342,9 +387,20 @@ enum UserEvent {
     UpdateReady(String),
     Restart,
     ExtDone(Result<String, String>),
+    /// «Добавить в Oxide» was pressed on a Chrome Web Store page.
+    StoreInstall(String),
+    DlProgress,
+    Ai(String),
+    AiPage(serde_json::Value, String),
+    AiReply(String),
+    Wallpaper(usize, String),
     Sugg(String),
     Downloads(String),
     DlStart(String, String),
+    WarpDone(Result<(), String>),
+    BypassState(&'static str),
+    /// Playback state of a tab: id, state ('1' playing, '0' paused, 'x' ended), title.
+    Media(usize, char, String),
     DlDone(String, Option<String>, bool),
     Extensions(String),
     AdCount(usize, u32),
@@ -383,6 +439,9 @@ impl Tab {
     }
 
     fn display_title(&self) -> String {
+        if self.url == SETTINGS_URL {
+            return "Настройки".to_string();
+        }
         if !self.title.is_empty() {
             self.title.clone()
         } else if self.url == START_URL {
@@ -470,13 +529,14 @@ fn open_panel(
     preamble: &str,
 ) -> wry::Result<WebView> {
     let p = proxy.clone();
-    let script = format!("{preamble}\n{HOTKEYS_JS}\n{ADBLOCK_JS}");
+    let hk = hotkeys();
+    let script = format!("{preamble}\n{hk}\n{ADBLOCK_JS}");
     let mut b = new_builder()
         .with_bounds(bounds)
         .with_background_color(BG)
         .with_initialization_script(&script)
         .with_ipc_handler(move |req| {
-            if let Some(k) = req.body().strip_prefix("hk:") {
+            if let Some(k) = hotkey(req.body()) {
                 if hotkey_ok(k) {
                     let _ = p.send_event(UserEvent::Key(k.to_string()));
                 }
@@ -563,6 +623,18 @@ fn cursor_for(dir: Option<ResizeDirection>) -> CursorIcon {
     }
 }
 
+/// The string sites see for each choice in the settings; `None` keeps the engine's own.
+fn user_agent(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "chrome" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+        "firefox" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:143.0) Gecko/20100101 Firefox/143.0",
+        "safari" => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+        "android" => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36",
+        "iphone" => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+        _ => return None,
+    })
+}
+
 fn open_tab(
     window: &Window,
     proxy: &EventLoopProxy<UserEvent>,
@@ -570,6 +642,7 @@ fn open_tab(
     url: &str,
     bounds: Rect,
     preamble: &str,
+    ua: Option<&str>,
 ) -> wry::Result<WebView> {
     let (p1, p2, p3, p4, p5, p6) = (
         proxy.clone(),
@@ -579,15 +652,26 @@ fn open_tab(
         proxy.clone(),
         proxy.clone(),
     );
-    let script = format!("{preamble}\n{HOTKEYS_JS}\n{GESTURES_JS}\n{ADBLOCK_JS}\n{FIND_JS}\n{PIP_JS}");
-    let builder = new_builder()
+    let hk = hotkeys();
+    let script = format!("{preamble}\n{hk}\n{GESTURES_JS}\n{ADBLOCK_JS}\n{FIND_JS}\n{PIP_JS}\n{}", include_str!("../ui/media.js"));
+    // Without extension support the button would install something that never runs.
+    let script = if cfg!(feature = "chrome-ext") {
+        format!("{script}\n{}", include_str!("../ui/store.js"))
+    } else {
+        script
+    };
+    let mut base = new_builder();
+    if let Some(ua) = ua {
+        base = base.with_user_agent(ua);
+    }
+    let builder = base
         .with_bounds(bounds)
         .with_background_color(BG)
         .with_initialization_script(&script)
         // Web pages can call ipc too, so accept only a fixed set of hotkey actions.
         .with_ipc_handler(move |req| {
             let body = req.body();
-            if let Some(k) = body.strip_prefix("hk:") {
+            if let Some(k) = hotkey(body) {
                 if k == "pane" {
                     let _ = p1.send_event(UserEvent::PaneFocus(id));
                 } else if hotkey_ok(k) {
@@ -595,6 +679,22 @@ fn open_tab(
                 }
             } else if let Some(n) = body.strip_prefix("adb:").and_then(|v| v.parse::<u32>().ok()) {
                 let _ = p1.send_event(UserEvent::AdCount(id, n.min(99_999)));
+            } else if let Some(m) = body.strip_prefix("med:") {
+                if let Some((state, title)) = m.split_once(':') {
+                    let title = title.chars().take(120).collect();
+                    let _ = p1.send_event(UserEvent::Media(id, state.chars().next().unwrap_or('x'), title));
+                }
+            } else if let Some(w) = body.strip_prefix("wall:") {
+                if w.is_empty() || w.starts_with("data:image/jpeg;base64,") && w.len() < 3_000_000 {
+                    let _ = p1.send_event(UserEvent::Wallpaper(id, w.to_string()));
+                }
+            } else if let Some(ext) = body.strip_prefix("store:") {
+                // Only the store itself may ask for an installation, and only by extension ID.
+                let from_store = req.uri().scheme_str() == Some("https")
+                    && req.uri().host() == Some("chromewebstore.google.com");
+                if from_store && ext.len() == 32 && ext.bytes().all(|c| (b'a'..=b'p').contains(&c)) {
+                    let _ = p1.send_event(UserEvent::StoreInstall(ext.to_string()));
+                }
             }
         })
         .with_navigation_handler(move |u| {
@@ -763,6 +863,8 @@ struct App {
     downloads_closed_at: Option<Instant>,
     dl_items: Vec<DlItem>,
     dl_next: usize,
+    /// The tab shown in the island as playing or paused.
+    media: Option<usize>,
     extensions: Option<WebView>,
     extensions_closed_at: Option<Instant>,
     adblock_off: Vec<String>,
@@ -852,15 +954,57 @@ impl App {
     }
 
     /// Left edge of the page area: after the app strip and the opened app panel.
-    fn content_x(&self) -> f64 {
-        self.border() + self.strip_w() + self.panel_w()
-    }
-
-    fn content_rect(&self) -> Rect {
+    fn ai_rect(&self) -> Rect {
         let (w, h) = self.size();
         let (b, ch) = (self.border(), self.chrome_h());
-        let x = self.content_x();
-        rect(x, b + ch, (w - b - x).max(0.0), (h - 2.0 * b - ch).max(0.0))
+        rect(w - b - ai::width(), b + ch, ai::width(), (h - 2.0 * b - ch).max(0.0))
+    }
+
+    fn ai_send(&self, m: serde_json::Value, page: String) {
+        let p = self.proxy.clone();
+        ai::handle(m, page, &self.db, move |out| {
+            let _ = p.send_event(UserEvent::AiReply(out));
+        });
+    }
+
+    fn ai_request(&mut self, body: &str) {
+        let Ok(m) = serde_json::from_str::<serde_json::Value>(body) else { return };
+        if m["a"] == "open" {
+            let url = if m["url"] == "ollama" { "https://ollama.com/download" } else { "https://lmstudio.ai/download" };
+            self.new_tab(url);
+            self.sync();
+        } else if m["a"] == "link" {
+            let url = m["url"].as_str().unwrap_or_default().to_string();
+            if url.starts_with("http") {
+                self.new_tab(&url);
+                self.sync();
+            }
+        } else if m["page"] == true {
+            // Page text is read only when the user presses a page button.
+            let p = self.proxy.clone();
+            let tab = self.active_tab().filter(|t| t.url.starts_with("http"));
+            match tab.and_then(|t| t.view.as_ref()) {
+                Some(v) => {
+                    let _ = v.evaluate_script_with_callback("document.body.innerText", move |text| {
+                        let text = serde_json::from_str::<String>(&text).unwrap_or_default();
+                        let _ = p.send_event(UserEvent::AiPage(m.clone(), text));
+                    });
+                }
+                None => ai::reply(&serde_json::json!({ "t": "error", "text": "Нет открытой веб-страницы", "seq": m["seq"] }).to_string()),
+            }
+        } else {
+            self.ai_send(m, String::new());
+        }
+    }
+
+    fn vtabs_rect(&self) -> Rect {
+        let (_, h) = self.size();
+        let (b, ch, w) = (self.border(), self.chrome_h(), vtabs::width());
+        rect(self.content_x() - w, b + ch, w, (h - 2.0 * b - ch).max(0.0))
+    }
+
+    fn content_x(&self) -> f64 {
+        self.border() + self.strip_w() + self.panel_w() + vtabs::width()
     }
 
     /// Page area of one tab: half of the window in split view, otherwise all of it.
@@ -882,72 +1026,12 @@ impl App {
         self.content_rect()
     }
 
-    fn side_rect(&self) -> Rect {
-        let (_, h) = self.size();
-        let (b, ch) = (self.border(), self.chrome_h());
-        rect(b, b + ch, STRIP_W, (h - 2.0 * b - ch).max(0.0))
-    }
-
-    fn app_panel_rect(&self) -> Rect {
-        let (_, h) = self.size();
-        let (b, ch) = (self.border(), self.chrome_h());
-        rect(b + STRIP_W, b + ch, self.panel_w(), (h - 2.0 * b - ch).max(0.0))
-    }
-
-    /// Panels that open next to the left strip (apps manager, collections).
-    fn left_panel_rect(&self, width: f64, max_h: f64) -> Rect {
-        let (w, h) = self.size();
-        let (b, ch) = (self.border(), self.chrome_h());
-        let strip = if self.side_on && !self.zen { STRIP_W } else { 0.0 };
-        let x = b + strip + 8.0;
-        let pw = width.min(w - x - 10.0).max(280.0);
-        let ph = (h - b - ch - 20.0).min(max_h).max(240.0);
-        rect(x, b + ch + 4.0, pw, ph)
-    }
-
-    fn apps_rect(&self) -> Rect {
-        self.left_panel_rect(360.0, 520.0)
-    }
-
-    fn col_rect(&self) -> Rect {
-        self.left_panel_rect(380.0, 560.0)
-    }
-
-    fn palette_rect(&self) -> Rect {
-        let (w, h) = self.size();
-        let (b, ch) = (self.border(), self.chrome_h());
-        let pw = PALETTE_W.min(w - 40.0).max(300.0);
-        let ph = PALETTE_H.min(h - b - ch - 60.0).max(200.0);
-        rect((w - pw) / 2.0, b + ch + 36.0, pw, ph)
-    }
-
-    fn settings_rect(&self) -> Rect {
-        let (w, h) = self.size();
-        let (b, ch) = (self.border(), self.chrome_h());
-        let sw = SETTINGS_W.min(w - 20.0).max(300.0);
-        let sh = (h - b - ch - 20.0).min(640.0).max(240.0);
-        rect(w - b - sw - 10.0, b + ch + 4.0, sw, sh)
-    }
-
-    fn toast_rect(&self) -> Rect {
-        let (w, h) = self.size();
-        let b = self.border();
-        let tw = 340.0_f64.min(w - 40.0).max(200.0);
-        rect((w - tw) / 2.0, h - b - 76.0, tw, 44.0)
-    }
-
-    fn downloads_rect(&self) -> Rect {
-        let (w, h) = self.size();
-        let (b, ch) = (self.border(), self.chrome_h());
-        let pw = 380.0_f64.min(w - 20.0).max(300.0);
-        let ph = (h - b - ch - 20.0).min(460.0).max(200.0);
-        rect(w - b - pw - 10.0, b + ch + 4.0, pw, ph)
-    }
-
     fn relayout(&self) {
         let (w, _) = self.size();
         let b = self.border();
         let _ = self.chrome.set_bounds(rect(b, b, (w - 2.0 * b).max(0.0), CHROME_H));
+        vtabs::set_bounds(self.vtabs_rect());
+        ai::set_bounds(self.ai_rect());
         for t in &self.tabs {
             if let Some(v) = &t.view {
                 let _ = v.set_bounds(self.rect_for_tab(t.id));
@@ -1020,6 +1104,50 @@ impl App {
         self.tabs.iter().find(|t| t.id == self.active)
     }
 
+    fn on_settings_tab(&self) -> bool {
+        self.active_tab().is_some_and(|t| t.url == SETTINGS_URL)
+    }
+
+    fn open_settings_tab(&mut self) {
+        match self.tabs.iter().find(|t| t.url == SETTINGS_URL).map(|t| t.id) {
+            Some(id) => self.select(id),
+            None => self.new_tab(SETTINGS_URL),
+        }
+        self.sync();
+    }
+
+    /// Keeps the settings panel and the small video window in step with the active tab.
+    fn overlays(&mut self) {
+        if self.on_settings_tab() {
+            if self.settings.is_none() {
+                self.settings_closed_at = None;
+                self.toggle_settings();
+            }
+        } else if self.settings.is_some() {
+            self.hide_settings();
+        }
+        let Some(id) = extras_mini() else { return };
+        let bounds = match self.tab_index(id) {
+            Some(i) if id != self.active => {
+                let (w, _) = self.size();
+                if let Some(v) = &self.tabs[i].view {
+                    let _ = v.set_visible(true);
+                    let _ = v.set_bounds(rect(((w - 360.0) / 2.0).max(0.0), self.border() + self.chrome_h(), 360.0, 203.0));
+                    raise(v);
+                }
+                return;
+            }
+            _ => self.rect_for_tab(id),
+        };
+        if let Some(t) = self.tab_index(id).map(|i| &self.tabs[i]) {
+            t.eval(VIDEO_OFF);
+            if let Some(v) = &t.view {
+                let _ = v.set_bounds(bounds);
+            }
+        }
+        MINI.set(None);
+    }
+
     fn show_active(&self) {
         for t in &self.tabs {
             let in_split = self.split.map_or(false, |(l, r)| t.id == l || t.id == r);
@@ -1029,7 +1157,8 @@ impl App {
 
     fn ensure_view(&mut self, id: usize) {
         let Some(i) = self.tab_index(id) else { return };
-        if self.tabs[i].view.is_some() {
+        // The settings tab has no page of its own: the settings panel is drawn over it.
+        if self.tabs[i].view.is_some() || self.tabs[i].url == SETTINGS_URL {
             return;
         }
         let bounds = self.rect_for_tab(id);
@@ -1038,6 +1167,7 @@ impl App {
             json!({
                 "search": search_url(&self.engine, ""),
                 "sites": self.db.top_sites(12),
+                "wall": self.db.get("wallpaper").unwrap_or_default(),
                 "accent": accent_hex(&self.accent).unwrap_or("#8b7cf6"),
                 "theme": self.theme,
             })
@@ -1052,10 +1182,15 @@ impl App {
             self.gestures,
             start
         );
-        if let Ok(v) = open_tab(&self.window, &self.proxy, id, &url, bounds, &preamble) {
+        let ua = self.db.get("ua").and_then(|k| user_agent(&k));
+        if let Ok(v) = open_tab(&self.window, &self.proxy, id, &url, bounds, &preamble, ua) {
             // Settings changes rebuild the page views, so the values can be captured here.
             #[cfg(feature = "netblock")]
             {
+                let p = self.proxy.clone();
+                extras::watch_downloads(&v, move || {
+                    let _ = p.send_event(UserEvent::DlProgress);
+                });
                 let _ = netblock::enable_passwords(&v);
                 if self.adblock {
                     let p = self.proxy.clone();
@@ -1074,7 +1209,9 @@ impl App {
                 if !self.ext_synced {
                     self.ext_synced = true;
                     if let Some(view) = &self.tabs[i].view {
-                        ext_host::sync(view, exts::enabled_paths(&self.ext_off));
+                        if !private::is_safe() {
+                            ext_host::sync(view, exts::enabled_paths(&self.ext_off));
+                        }
                     }
                 }
             }
@@ -1104,6 +1241,11 @@ impl App {
     fn close_tab(&mut self, id: usize) {
         let Some(pos) = self.tab_index(id) else { return };
         let t = self.tabs.remove(pos);
+        #[cfg(any(feature = "chrome-ext", feature = "netblock"))]
+        {
+            preview::hide();
+            preview::forget(id);
+        }
         if self.split.map_or(false, |(l, r)| l == id || r == id) {
             self.split = None;
         }
@@ -1127,6 +1269,14 @@ impl App {
     fn select(&mut self, id: usize) {
         if self.tab_index(id).is_some() {
             self.touch_active();
+            #[cfg(any(feature = "chrome-ext", feature = "netblock"))]
+            {
+                preview::hide();
+                let old = self.active;
+                if let Some(v) = self.active_tab().and_then(|t| t.view.as_ref()).filter(|_| old != id) {
+                    preview::capture(old, v);
+                }
+            }
             if let Some((l, r)) = self.split {
                 if id != l && id != r {
                     // in split view the chosen tab replaces the tab of the active pane
@@ -1177,6 +1327,7 @@ impl App {
             .iter()
             .map(|t| json!({ "id": t.id, "title": t.display_title(), "url": t.url, "loading": t.loading, "asleep": t.asleep, "pair": self.split.map_or(false, |(l, r)| t.id == l || t.id == r) }))
             .collect();
+        vtabs::update(&json!(list), self.active);
         let _ = self
             .chrome
             .evaluate_script(&format!("setTabs({}, {})", json!(list), self.active));
@@ -1188,6 +1339,12 @@ impl App {
                 .chrome
                 .evaluate_script(&format!("setStarred({})", self.db.is_bookmarked(&t.url)));
             let _ = self.chrome.evaluate_script(&format!("setBlocked({})", t.blocked + t.net_blocked));
+        }
+        let gone = self.media.map_or(false, |id| {
+            self.tab_index(id).map_or(true, |i| self.tabs[i].view.is_none())
+        });
+        if gone {
+            let _ = self.chrome.evaluate_script("setMedia(null)");
         }
         let _ = self
             .chrome
@@ -1250,6 +1407,15 @@ impl App {
     }
 
     // ----- toast -----
+
+    #[cfg(any(feature = "chrome-ext", feature = "netblock"))]
+    fn round_popups(&self) {
+        let toast = self.toast_view.borrow();
+        [&self.palette, &self.settings, &self.sugg, &self.downloads, &self.extensions, &self.apps_panel, &self.col_panel, &*toast]
+            .into_iter()
+            .flatten()
+            .for_each(extras::round);
+    }
 
     fn toast(&self, msg: &str) {
         let gen = self.toast_gen.get() + 1;
@@ -1416,155 +1582,6 @@ impl App {
 
     // ----- settings panel -----
 
-    fn settings_state(&self) -> Value {
-        let home_start = self.home == START_URL;
-        let home_url = if home_start { "" } else { self.home.as_str() };
-        json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "theme": self.theme,
-            "accent": self.accent,
-            "engine": self.engine,
-            "homeStart": home_start,
-            "homeUrl": home_url,
-            "restore": self.restore,
-            "adblock": self.adblock,
-            "gestures": self.gestures,
-            "autoupdate": self.autoupdate,
-            "sleep": self.sleep_minutes,
-            "mem": self.mem_text,
-            "autoinstall": self.autoinstall,
-            "sidebar": self.side_on,
-            "updateReady": self.update_ready,
-            "bypass": self.bypass_mode,
-            "bypassProxy": self.bypass_proxy,
-            "bypassHosts": self.bypass_hosts,
-            "bypassDirty": self.bypass_dirty,
-            "update": self.update_version,
-            "status": self.update_status,
-        })
-    }
-
-    fn push_settings(&self) {
-        if let Some(p) = &self.settings {
-            let _ = p.evaluate_script(&format!("setState({})", self.settings_state()));
-        }
-    }
-
-    fn toggle_settings(&mut self) {
-        if self.settings.is_some() {
-            self.hide_settings();
-            return;
-        }
-        // A click on the gear first blurs (and closes) the panel: do not reopen it right away.
-        if let Some(t) = self.settings_closed_at {
-            if t.elapsed() < Duration::from_millis(300) {
-                return;
-            }
-        }
-        self.hide_palette();
-        self.hide_downloads();
-        self.hide_extensions();
-        self.hide_sugg();
-        self.hide_apps();
-        self.hide_collections();
-        let p = self.proxy.clone();
-        let bounds = self.settings_rect();
-        self.settings = new_builder()
-            .with_bounds(bounds)
-            .with_background_color(BG)
-            .with_html(ui_html(SETTINGS_HTML))
-            .with_ipc_handler(move |req| {
-                let _ = p.send_event(UserEvent::Settings(req.body().to_string()));
-            })
-            .build_as_child(&self.window)
-            .ok();
-    }
-
-    fn hide_settings(&mut self) {
-        if self.settings.take().is_some() {
-            self.settings_closed_at = Some(Instant::now());
-            self.apply_pending();
-            if let Some(v) = self.active_tab().and_then(|t| t.view.as_ref()) {
-                let _ = v.focus();
-            }
-        }
-    }
-
-    fn set_setting(&mut self, key: &str, value: &str) {
-        let on = value == "on";
-        match key {
-            "theme" if matches!(value, "auto" | "dark" | "light") => {
-                self.theme = value.to_string();
-                self.db.set("theme", value);
-                self.apply_theme();
-            }
-            "accent" if accent_hex(value).is_some() => {
-                self.accent = value.to_string();
-                self.db.set("accent", value);
-                self.apply_accent();
-            }
-            "engine" if matches!(value, "duckduckgo" | "google") => {
-                self.engine = value.to_string();
-                self.db.set("engine", value);
-            }
-            "home" => {
-                let home = if value == "start" || value.trim().is_empty() {
-                    START_URL.to_string()
-                } else {
-                    normalize(value, &self.engine)
-                };
-                self.db.set("home", &home);
-                self.home = home;
-            }
-            "restore" => {
-                self.restore = on;
-                self.db.set("restore", value);
-            }
-            "adblock" => {
-                self.adblock = on;
-                self.db.set("adblock", value);
-                self.pending_refresh = true;
-            }
-            "gestures" => {
-                self.gestures = on;
-                self.db.set("gestures", value);
-                self.pending_refresh = true;
-            }
-            "sleep" if matches!(value, "0" | "5" | "15" | "30") => {
-                self.sleep_minutes = value.parse().unwrap_or(15);
-                self.db.set("sleep", value);
-            }
-            "autoupdate" => {
-                self.autoupdate = on;
-                self.db.set("autoupdate", value);
-            }
-            "autoinstall" => {
-                self.autoinstall = on;
-                self.db.set("autoinstall", value);
-            }
-            "sidebar" => {
-                self.set_side(on);
-            }
-            "bypass" if matches!(value, "off" | "list" | "all") => {
-                self.bypass_mode = value.to_string();
-                self.db.set("bypass", value);
-                self.bypass_dirty = true;
-            }
-            "bypassproxy" => {
-                self.bypass_proxy = value.trim().to_string();
-                self.db.set("bypass_proxy", value.trim());
-                self.bypass_dirty = true;
-            }
-            "bypasshosts" => {
-                self.bypass_hosts = value.trim().to_string();
-                self.db.set("bypass_hosts", value.trim());
-                self.bypass_dirty = true;
-            }
-            _ => {}
-        }
-        self.push_settings();
-    }
-
     // ----- address bar suggestions -----
 
     fn handle_sug(&mut self, rest: &str) {
@@ -1685,85 +1702,6 @@ impl App {
     }
 
     // ----- downloads -----
-
-    fn dl_active(&self) -> usize {
-        self.dl_items.iter().filter(|d| !d.done).count()
-    }
-
-    fn push_downloads(&self) {
-        let items: Vec<Value> = self
-            .dl_items
-            .iter()
-            .rev()
-            .map(|d| json!({ "id": d.id, "name": d.name, "path": d.path, "done": d.done, "ok": d.ok }))
-            .collect();
-        if let Some(p) = &self.downloads {
-            let _ = p.evaluate_script(&format!("setState({})", json!(items)));
-        }
-        let _ = self
-            .chrome
-            .evaluate_script(&format!("setDownloads({}, {})", self.dl_items.len(), self.dl_active()));
-    }
-
-    fn toggle_downloads(&mut self) {
-        if self.downloads.is_some() {
-            self.hide_downloads();
-            return;
-        }
-        if let Some(t) = self.downloads_closed_at {
-            if t.elapsed() < Duration::from_millis(300) {
-                return;
-            }
-        }
-        self.hide_palette();
-        self.hide_settings();
-        self.hide_extensions();
-        self.hide_sugg();
-        self.hide_apps();
-        self.hide_collections();
-        let p = self.proxy.clone();
-        let bounds = self.downloads_rect();
-        self.downloads = new_builder()
-            .with_bounds(bounds)
-            .with_background_color(BG)
-            .with_html(ui_html(DOWNLOADS_HTML))
-            .with_ipc_handler(move |req| {
-                let _ = p.send_event(UserEvent::Downloads(req.body().to_string()));
-            })
-            .build_as_child(&self.window)
-            .ok();
-    }
-
-    fn hide_downloads(&mut self) {
-        if self.downloads.take().is_some() {
-            self.downloads_closed_at = Some(Instant::now());
-            if let Some(v) = self.active_tab().and_then(|t| t.view.as_ref()) {
-                let _ = v.focus();
-            }
-        }
-    }
-
-    fn dl_action(&mut self, msg: &str) {
-        if msg == "close" {
-            self.hide_downloads();
-        } else if msg == "ready" {
-            self.apply_look();
-            self.push_downloads();
-        } else if msg == "clear" {
-            self.dl_items.retain(|d| !d.done);
-            self.push_downloads();
-        } else if msg == "folder" {
-            self.run_command("downloads");
-        } else if let Some(id) = msg.strip_prefix("open:").and_then(|s| s.parse::<usize>().ok()) {
-            if let Some(d) = self.dl_items.iter().find(|d| d.id == id && d.done && d.ok) {
-                open_path(&d.path);
-            }
-        } else if let Some(id) = msg.strip_prefix("show:").and_then(|s| s.parse::<usize>().ok()) {
-            if let Some(d) = self.dl_items.iter().find(|d| d.id == id && d.done && d.ok) {
-                reveal_in_folder(&d.path);
-            }
-        }
-    }
 
     // ----- zoom (remembered per site) -----
 
@@ -1887,14 +1825,6 @@ impl App {
 
     // ----- extensions panel -----
 
-    fn extensions_rect(&self) -> Rect {
-        let (w, h) = self.size();
-        let (b, ch) = (self.border(), self.chrome_h());
-        let pw = 340.0_f64.min(w - 20.0).max(280.0);
-        let ph = (h - b - ch - 20.0).min(560.0).max(240.0);
-        rect(w - b - pw - 10.0, b + ch + 4.0, pw, ph)
-    }
-
     fn ext_state(&self) -> Value {
         let (host, blocked, http) = match self.active_tab() {
             Some(t) => (host_of(&t.url), t.blocked + t.net_blocked, t.url.starts_with("http")),
@@ -1920,103 +1850,6 @@ impl App {
             "restart": self.ext_restart,
             "busy": self.ext_busy,
         })
-    }
-
-    fn push_extensions(&self) {
-        if let Some(p) = &self.extensions {
-            let _ = p.evaluate_script(&format!("setState({})", self.ext_state()));
-        }
-    }
-
-    fn toggle_extensions(&mut self) {
-        if self.extensions.is_some() {
-            self.hide_extensions();
-            return;
-        }
-        if let Some(t) = self.extensions_closed_at {
-            if t.elapsed() < Duration::from_millis(300) {
-                return;
-            }
-        }
-        self.hide_palette();
-        self.hide_settings();
-        self.hide_downloads();
-        self.hide_sugg();
-        self.hide_apps();
-        self.hide_collections();
-        let p = self.proxy.clone();
-        let bounds = self.extensions_rect();
-        self.extensions = new_builder()
-            .with_bounds(bounds)
-            .with_background_color(BG)
-            .with_html(ui_html(EXT_HTML))
-            .with_ipc_handler(move |req| {
-                let _ = p.send_event(UserEvent::Extensions(req.body().to_string()));
-            })
-            .build_as_child(&self.window)
-            .ok();
-    }
-
-    fn hide_extensions(&mut self) {
-        if self.extensions.take().is_some() {
-            self.extensions_closed_at = Some(Instant::now());
-            self.apply_pending();
-            if let Some(v) = self.active_tab().and_then(|t| t.view.as_ref()) {
-                let _ = v.focus();
-            }
-        }
-    }
-
-    fn ext_action(&mut self, msg: &str) {
-        if msg == "close" {
-            self.hide_extensions();
-        } else if msg == "ready" {
-            self.apply_look();
-            self.push_extensions();
-        } else if let Some(src) = msg.strip_prefix("install:") {
-            if !self.ext_busy {
-                self.ext_busy = true;
-                let src = src.to_string();
-                let p = self.proxy.clone();
-                std::thread::spawn(move || {
-                    let _ = p.send_event(UserEvent::ExtDone(exts::install(&src)));
-                });
-                self.toast("Устанавливаю расширение…");
-            }
-            self.push_extensions();
-        } else if let Some(rest) = msg.strip_prefix("toggle:") {
-            if let Some((id, v)) = rest.rsplit_once(':') {
-                self.ext_off.retain(|x| x != id);
-                if v != "on" {
-                    self.ext_off.push(id.to_string());
-                }
-                self.db.set("ext_off", &self.ext_off.join("|"));
-                self.ext_restart = true;
-            }
-            self.push_extensions();
-        } else if let Some(id) = msg.strip_prefix("remove:") {
-            exts::remove(id);
-            self.ext_off.retain(|x| x != id);
-            self.db.set("ext_off", &self.ext_off.join("|"));
-            self.ext_restart = true;
-            self.push_extensions();
-        } else if msg == "restart" {
-            let _ = self.proxy.send_event(UserEvent::Restart);
-        } else if let Some(v) = msg.strip_prefix("set:adblock=") {
-            self.set_setting("adblock", v);
-            self.push_extensions();
-        } else if let Some(v) = msg.strip_prefix("set:site=") {
-            let host = self.active_tab().map(|t| host_of(&t.url)).unwrap_or_default();
-            if !host.is_empty() {
-                self.adblock_off.retain(|h| h != &host);
-                if v != "on" {
-                    self.adblock_off.push(host);
-                }
-                self.db.set("adblock_off", &self.adblock_off.join(","));
-                self.pending_refresh = true;
-            }
-            self.push_extensions();
-        }
     }
 
     // ----- side strip, app panel, split view, collections -----
@@ -2086,6 +1919,10 @@ impl App {
                 Ok(v) => {
                     #[cfg(feature = "netblock")]
                     {
+                        let p = self.proxy.clone();
+                        extras::watch_downloads(&v, move || {
+                            let _ = p.send_event(UserEvent::DlProgress);
+                        });
                         let _ = netblock::enable_passwords(&v);
                         if self.adblock {
                             let _ = netblock::attach(&v, self.adblock_off.clone(), Box::new(|| {}));
@@ -2486,7 +2323,33 @@ impl App {
                 }
             }
             "bookmark" => self.toggle_bookmark(),
-            "settings" => self.toggle_settings(),
+            "settings" => self.open_settings_tab(),
+            "close" => {
+                let id = self.active;
+                self.close_tab(id);
+                self.sync();
+            }
+            "bypasstoggle" => {
+                if self.bypass_mode == "off" {
+                    let last = self.db.get("bypass_last").unwrap_or_else(|| "list".to_string());
+                    self.set_setting("bypass", &last);
+                } else {
+                    self.db.set("bypass_last", &self.bypass_mode);
+                    self.set_setting("bypass", "off");
+                }
+            }
+            "warp" => {
+                #[cfg(feature = "warp")]
+                {
+                    self.toast("Подбираю конфиг WARP, это до минуты…");
+                    let p = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let _ = p.send_event(UserEvent::WarpDone(warp::regenerate()));
+                    });
+                }
+                #[cfg(not(feature = "warp"))]
+                self.toast("В этой сборке нет WARP");
+            }
             "downloads" => {
                 let _ = std::process::Command::new("explorer").arg(downloads_dir()).spawn();
             }
@@ -2551,6 +2414,73 @@ impl App {
             "zoomin" => self.zoom_step(1),
             "zoomout" => self.zoom_step(-1),
             "zoomreset" => self.zoom_step(0),
+            "shot" => {
+                #[cfg(any(feature = "chrome-ext", feature = "netblock"))]
+                if let Some(v) = self.active_tab().and_then(|t| t.view.as_ref()) {
+                    let p = self.proxy.clone();
+                    extras::screenshot(v, move |msg| {
+                        let _ = p.send_event(UserEvent::Toast(msg.to_string()));
+                    });
+                }
+                #[cfg(not(any(feature = "chrome-ext", feature = "netblock")))]
+                self.toast("В этой сборке нет снимков");
+            }
+            "private" => {
+                if !private::spawn() {
+                    self.toast("Не удалось открыть приватное окно");
+                }
+            }
+            "translate" => {
+                let url = self.active_tab().map(|t| t.url.clone()).unwrap_or_default();
+                if url.starts_with("http") {
+                    let enc: String = url.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+                    self.navigate_url(&format!("https://translate.google.com/translate?sl=auto&tl=ru&u={enc}"));
+                }
+            }
+            "import" => {
+                let n = private::import_bookmarks(&self.db);
+                self.toast(&format!("Импортировано закладок: {n}"));
+            }
+            "vtabs" => {
+                let p = self.proxy.clone();
+                // relayout() below gives the panel its real size.
+                vtabs::toggle(&self.window, self.vtabs_rect(), move |body| {
+                    let _ = p.send_event(match body.as_str() {
+                        "new" => UserEvent::Key(body),
+                        _ => UserEvent::Chrome(body),
+                    });
+                });
+                self.relayout();
+                self.sync();
+            }
+            "ai" => {
+                let p = self.proxy.clone();
+                ai::toggle(&self.window, self.ai_rect(), move |body| {
+                    let _ = p.send_event(UserEvent::Ai(body));
+                });
+                self.relayout();
+            }
+            "wipe" => {
+                thread_local!(static ASKED: std::cell::Cell<Option<std::time::Instant>> = Default::default());
+                if ASKED.replace(Some(std::time::Instant::now())).is_none_or(|t| t.elapsed().as_secs() > 15) {
+                    self.toast("Выйдет из всех сайтов. Для подтверждения выберите ещё раз");
+                    return;
+                }
+                ASKED.set(None);
+                #[cfg(any(feature = "chrome-ext", feature = "netblock"))]
+                {
+                    let p = self.proxy.clone();
+                    let done = move |m: &str| {
+                        let _ = p.send_event(UserEvent::Toast(m.to_string()));
+                    };
+                    if self.active_tab().and_then(|t| t.view.as_ref()).is_some_and(|v| extras::wipe(v, done)) {
+                        self.db.clear_history();
+                        self.closed.clear();
+                    } else {
+                        self.toast("Откройте обычную вкладку и повторите");
+                    }
+                }
+            }
             "reader" => {
                 if let Some(t) = self.active_tab() {
                     t.eval(READER_JS);
@@ -2587,6 +2517,7 @@ impl App {
 }
 
 fn main() -> wry::Result<()> {
+    private::setup();
     let db = Db::open().expect("cannot open database");
     let on = |key: &str| db.get(key).as_deref() != Some("off");
     let engine = match db.get("engine").as_deref() {
@@ -2603,9 +2534,15 @@ fn main() -> wry::Result<()> {
     let sleep_minutes: u32 = db.get("sleep").and_then(|s| s.parse().ok()).unwrap_or(15);
     let (adblock, gestures, restore, autoupdate) = (on("adblock"), on("gestures"), on("restore"), on("autoupdate"));
     let autoinstall = on("autoinstall");
-    let bypass_mode = db.get("bypass").unwrap_or_else(|| "list".to_string());
+    let safe = private::check_safe(&db);
+    let bypass_mode = if safe { "off".to_string() } else { db.get("bypass").unwrap_or_else(|| "list".to_string()) };
     let bypass_proxy = db.get("bypass_proxy").unwrap_or_default();
     let bypass_hosts = db.get("bypass_hosts").unwrap_or_default();
+    #[cfg(feature = "warp")]
+    // A private window uses the WARP client of the main one.
+    if !safe && !private::is_private() && db.get("warp").as_deref() == Some("1") && bypass_proxy == warp::PROXY {
+        let _ = warp::start();
+    }
     let ext_off: Vec<String> = db
         .get("ext_off")
         .map(|s| s.split('|').filter(|h| !h.is_empty()).map(|h| h.to_string()).collect())
@@ -2625,11 +2562,9 @@ fn main() -> wry::Result<()> {
     // Network options are WebView2 start-up arguments: they must be fixed before the first webview exists.
     {
         let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
-        if bypass_mode != "off" {
-            let local = if bypass_proxy.trim().is_empty() { bypass::start() } else { None };
-            if let Some(pac) = bypass::pac_url(&bypass_mode, &bypass_proxy, &bypass_hosts, local) {
-                args.push_str(&format!(" --proxy-pac-url={pac}"));
-            }
+        bypass::configure(&bypass_mode, &bypass_proxy, &bypass_hosts);
+        if let Some(port) = bypass::start().filter(|_| !safe) {
+            args.push_str(&format!(" --proxy-pac-url={}", bypass::pac_url(port)));
         }
         let _ = BROWSER_ARGS.set(args);
     }
@@ -2637,6 +2572,12 @@ fn main() -> wry::Result<()> {
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    {
+        let p = proxy.clone();
+        bypass::monitor(move |st| {
+            let _ = p.send_event(UserEvent::BypassState(st));
+        });
+    }
 
     let icon = Icon::from_rgba(include_bytes!("../assets/icon_64.rgba").to_vec(), 64, 64).ok();
     // x, y, width, height saved on the previous run
@@ -2652,7 +2593,7 @@ fn main() -> wry::Result<()> {
         .map(|(_, _, w, h)| (w.clamp(720.0, 7680.0), h.clamp(480.0, 4320.0)))
         .unwrap_or((1280.0, 800.0));
     let mut builder = WindowBuilder::new()
-        .with_title("Oxide")
+        .with_title(if private::is_private() { "Oxide — приватное окно" } else { "Oxide" })
         .with_window_icon(icon)
         .with_decorations(false)
         .with_inner_size(LogicalSize::new(w0, h0))
@@ -2704,6 +2645,7 @@ fn main() -> wry::Result<()> {
         downloads_closed_at: None,
         dl_items: Vec::new(),
         dl_next: 1,
+        media: None,
         extensions: None,
         extensions_closed_at: None,
         adblock_off,
@@ -2812,6 +2754,17 @@ fn main() -> wry::Result<()> {
     let mut edge: Option<ResizeDirection> = None;
 
     event_loop.run(move |event, _, flow| {
+        if let Event::MainEventsCleared = event {
+            app.overlays();
+        }
+        #[cfg(any(feature = "chrome-ext", feature = "netblock"))]
+        if let Event::MainEventsCleared = event {
+            app.round_popups();
+        }
+        #[cfg(feature = "warp")]
+        if let Event::LoopDestroyed = event {
+            warp::stop();
+        }
         *flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(UserEvent::Chrome(msg)) => {
@@ -2820,6 +2773,14 @@ fn main() -> wry::Result<()> {
                     "ready" => {
                         app.apply_look();
                         true
+                    }
+                    "media:toggle" => {
+                        if let Some(i) = app.media.and_then(|id| app.tab_index(id)) {
+                            if let Some(v) = &app.tabs[i].view {
+                                let _ = v.evaluate_script("window.__oxMedia && window.__oxMedia()");
+                            }
+                        }
+                        false
                     }
                     "new" => {
                         app.run_command("new");
@@ -2848,7 +2809,7 @@ fn main() -> wry::Result<()> {
                         false
                     }
                     "settings" => {
-                        app.toggle_settings();
+                        app.open_settings_tab();
                         false
                     }
                     "dlpanel" => {
@@ -2857,6 +2818,10 @@ fn main() -> wry::Result<()> {
                     }
                     "extensions" => {
                         app.toggle_extensions();
+                        false
+                    }
+                    "ai" | "bypasstoggle" => {
+                        app.run_command(&msg);
                         false
                     }
                     "updatenow" => {
@@ -2887,7 +2852,37 @@ fn main() -> wry::Result<()> {
                         false
                     }
                     m => {
-                        if let Some(id) = m.strip_prefix("select:").and_then(|s| s.parse::<usize>().ok()) {
+                        if let Some(video) = m.strip_prefix("mini:").and_then(|s| s.parse::<usize>().ok()) {
+                            let old = MINI.replace(None);
+                            if let Some(i) = old.and_then(|o| app.tab_index(o)) {
+                                app.tabs[i].eval(VIDEO_OFF);
+                                app.show_active();
+                                app.relayout();
+                            }
+                            if old != Some(video) && video != app.active {
+                                if let Some(i) = app.tab_index(video) {
+                                    app.tabs[i].eval(VIDEO_ON);
+                                    MINI.set(Some(video));
+                                }
+                            }
+                        } else if let Some(peek) = m.strip_prefix("peek:") {
+                            #[cfg(any(feature = "chrome-ext", feature = "netblock"))]
+                            match peek.split_once(':').and_then(|(i, x)| Some((i.parse::<usize>().ok()?, x.parse::<f64>().ok()?))) {
+                                Some((id, x)) => {
+                                    if let Some(i) = app.tab_index(id).filter(|_| id != app.active) {
+                                        let (b, top) = (app.border(), app.chrome_h());
+                                        let left = (b + x).min(app.size().0 - 264.0).max(b);
+                                        let bounds = wry::Rect {
+                                            position: wry::dpi::LogicalPosition::new(left, b + top).into(),
+                                            size: wry::dpi::LogicalSize::new(260.0, 182.0).into(),
+                                        };
+                                        preview::show(&app.window, bounds, id, &app.tabs[i].title);
+                                    }
+                                }
+                                None => preview::hide(),
+                            }
+                            let _ = peek;
+                        } else if let Some(id) = m.strip_prefix("select:").and_then(|s| s.parse::<usize>().ok()) {
                             app.select(id);
                         } else if let Some(id) = m.strip_prefix("close:").and_then(|s| s.parse::<usize>().ok()) {
                             app.close_tab(id);
@@ -2989,9 +2984,26 @@ fn main() -> wry::Result<()> {
                     app.tabs[i].title.clear();
                     app.tabs[i].blocked = 0;
                     app.tabs[i].net_blocked = 0;
+                    if app.media == Some(app.tabs[i].id) {
+                        app.media = None;
+                        let _ = app.chrome.evaluate_script("setMedia(null)");
+                    }
                 }
                 app.apply_zoom(id);
                 app.sync();
+            }
+            Event::UserEvent(UserEvent::Wallpaper(id, data)) => {
+                // Only the built-in start page may change the wallpaper.
+                if app.tab_index(id).is_some_and(|i| app.tabs[i].url == START_URL) {
+                    app.db.set("wallpaper", &data);
+                }
+            }
+            Event::UserEvent(UserEvent::Ai(body)) => app.ai_request(&body),
+            Event::UserEvent(UserEvent::AiPage(m, text)) => app.ai_send(m, text),
+            Event::UserEvent(UserEvent::AiReply(out)) => ai::reply(&out),
+            Event::UserEvent(UserEvent::DlProgress) => app.push_downloads(),
+            Event::UserEvent(UserEvent::StoreInstall(id)) => {
+                app.ext_action(&format!("install:{id}"));
             }
             Event::UserEvent(UserEvent::ExtDone(res)) => {
                 app.ext_busy = false;
@@ -3074,6 +3086,43 @@ fn main() -> wry::Result<()> {
                 }
             }
             Event::UserEvent(UserEvent::Downloads(msg)) => app.dl_action(&msg),
+            Event::UserEvent(UserEvent::Media(id, state, title)) => {
+                if state == 'x' {
+                    if app.media == Some(id) {
+                        app.media = None;
+                        let _ = app.chrome.evaluate_script("setMedia(null)");
+                    }
+                } else {
+                    app.media = Some(id);
+                    let _ = app
+                        .chrome
+                        .evaluate_script(&format!("setMedia({}, {}, {})", id, json!(title), state == '1'));
+                }
+            }
+            Event::UserEvent(UserEvent::BypassState(st)) => {
+                // The window is up and running, so this start succeeded.
+                app.db.set("boots", "0");
+                if private::is_safe() {
+                    app.window.set_title("Oxide — безопасный режим");
+                }
+                let _ = app.chrome.evaluate_script(&format!("setBypass('{st}')"));
+            }
+            Event::UserEvent(UserEvent::WarpDone(res)) => match res {
+                Ok(()) => {
+                    #[cfg(feature = "warp")]
+                    {
+                        let restart = false;
+                        app.db.set("warp", "1");
+                        app.set_setting("bypassproxy", warp::PROXY);
+                        if app.bypass_mode == "off" {
+                            app.set_setting("bypass", "list");
+                        }
+                        app.bypass_dirty = restart;
+                        app.toast(if restart { "WARP подключён. Перезапустите Oxide" } else { "Новый конфиг работает" });
+                    }
+                }
+                Err(e) => app.toast(&format!("WARP: {e}")),
+            },
             Event::UserEvent(UserEvent::DlStart(url, path)) => {
                 let name = std::path::Path::new(&path)
                     .file_name()
@@ -3082,7 +3131,7 @@ fn main() -> wry::Result<()> {
                 let id = app.dl_next;
                 app.dl_next += 1;
                 app.dl_items.push(DlItem { id, name: name.clone(), path, url, done: false, ok: false });
-                app.toast(&format!("Скачивание: {name}"));
+                let _ = app.chrome.evaluate_script(&format!("islandDl({}, 'run')", json!(name)));
                 app.push_downloads();
             }
             Event::UserEvent(UserEvent::DlDone(url, path, ok)) => {
@@ -3099,11 +3148,8 @@ fn main() -> wry::Result<()> {
                     }
                     name = d.name.clone();
                 }
-                app.toast(&if ok {
-                    format!("Скачано: {name}")
-                } else {
-                    "Не удалось скачать файл".to_string()
-                });
+                let state = if ok { "ok" } else { "fail" };
+                let _ = app.chrome.evaluate_script(&format!("islandDl({}, '{state}')", json!(name)));
                 app.push_downloads();
             }
             Event::UserEvent(UserEvent::Toast(msg)) => app.toast(&msg),
@@ -3180,3 +3226,18 @@ fn main() -> wry::Result<()> {
         }
     });
 }
+
+// ---------- small video window under the island ----------
+thread_local!(static MINI: std::cell::Cell<Option<usize>> = Default::default());
+
+fn extras_mini() -> Option<usize> {
+    MINI.get()
+}
+
+fn raise(_view: &WebView) {
+    #[cfg(any(feature = "chrome-ext", feature = "netblock"))]
+    extras::raise(_view);
+}
+
+const VIDEO_ON: &str = "(()=>{const v=[...document.querySelectorAll('video')].sort((a,b)=>b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight)[0];if(!v)return;v.dataset.rbMini=v.getAttribute('style')||'';v.style.cssText='position:fixed!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important;background:#000;object-fit:contain'})()";
+const VIDEO_OFF: &str = "(()=>{const v=document.querySelector('video[data-rb-mini]');if(!v)return;v.setAttribute('style',v.dataset.rbMini);delete v.dataset.rbMini})()";

@@ -46,13 +46,15 @@
   @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
 </style></head><body>
   <header>
-    <h1>Загрузки</h1>
+    <h1><button class="link" id="tabDl">Загрузки</button> <button class="link" id="tabHist">История</button></h1>
     <div class="hbtns">
+      <button class="link" onclick="ipc.postMessage('settings')">Настройки</button>
       <button class="link" onclick="ipc.postMessage('folder')">Папка</button>
       <button class="link" onclick="ipc.postMessage('clear')">Очистить список</button>
     </div>
   </header>
   <div id="list"></div>
+  <div id="hist" hidden style="overflow:auto;max-height:calc(100vh - 70px)"></div>
 
   <script>
     const list = document.getElementById('list');
@@ -79,6 +81,21 @@
         if (!d.done) {
           st.textContent = 'Скачивается…';
           el.querySelector('.info').insertAdjacentHTML('beforeend', '<div class="bar"></div>');
+          if (d.pct !== undefined) {
+            st.textContent = (d.paused ? 'Пауза · ' : '') + (d.pct >= 0 ? d.pct + '% · ' : '') + d.mb.toFixed(1) + ' МБ';
+            if (d.pct >= 0) {
+              const bar = el.querySelector('.bar');
+              bar.style.cssText = `animation:none;background:linear-gradient(90deg,var(--accent) ${d.pct}%,#8884 ${d.pct}%)`;
+              bar.className = 'pbar';
+              bar.style.height = '4px';
+              bar.style.borderRadius = '4px';
+            }
+            for (const [cmd, label] of [['pause', d.paused ? 'Дальше' : 'Пауза'], ['cancel', 'Отмена']]) {
+              const b = document.createElement('button'); b.textContent = label;
+              b.onclick = () => ipc.postMessage(cmd + ':' + d.id);
+              acts.append(b);
+            }
+          }
         } else if (d.ok) {
           st.textContent = 'Готово';
           const o = document.createElement('button'); o.textContent = 'Открыть';
@@ -102,6 +119,33 @@
 
     window.addEventListener('keydown', e => { if (e.key === 'Escape') ipc.postMessage('close'); });
     window.addEventListener('blur', () => ipc.postMessage('close'));
+    const hist = document.getElementById('hist');
+    const clear = document.querySelector('[onclick*="\'clear\'"]');
+    let tab = 'dl';
+    function show(name) {
+      tab = name;
+      list.hidden = name !== 'dl';
+      hist.hidden = name !== 'hist';
+      tabDl.style.opacity = name === 'dl' ? 1 : .45;
+      tabHist.style.opacity = name === 'hist' ? 1 : .45;
+      clear.textContent = name === 'dl' ? 'Очистить список' : 'Очистить историю';
+    }
+    tabDl.onclick = () => show('dl');
+    tabHist.onclick = () => show('hist');
+    clear.onclick = () => ipc.postMessage(tab === 'dl' ? 'clear' : 'histclear');
+    function setHistory(rows) {
+      hist.textContent = rows.length ? '' : 'История пуста';
+      for (const r of rows) {
+        const b = document.createElement('button');
+        b.className = 'link';
+        b.style.cssText = 'display:block;width:100%;text-align:left;padding:8px 12px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis';
+        b.textContent = r.title || r.url;
+        b.title = r.url;
+        b.onclick = () => ipc.postMessage('visit:' + r.url);
+        hist.append(b);
+      }
+    }
+    show('dl');
     ipc.postMessage('ready');
   </script>
 </body></html>

@@ -37,7 +37,10 @@ pub fn check() -> Result<Option<String>, String> {
 /// Returns the new version; the new file takes effect after a restart.
 pub fn apply() -> Result<String, String> {
     let (owner, name) = repo()?;
-    let status = Update::configure()
+    let mut update = Update::configure();
+    #[cfg(signed_updates)]
+    update.verifying_keys([*include_bytes!("../assets/update.pub")]);
+    let status = update
         .repo_owner(owner)
         .repo_name(name)
         .bin_name("oxide")

@@ -48,47 +48,122 @@ pub fn start() -> Option<u16> {
     Some(port)
 }
 
-/// PAC script (as a data: URL) that sends the chosen https sites to the proxy.
-/// `custom` is the user's own proxy (socks5://host:port, http://host:port); if empty the local helper is used.
-pub fn pac_url(mode: &str, custom: &str, extra: &str, local: Option<u16>) -> Option<String> {
-    let target = directive(custom, local)?;
-    let mut hosts: Vec<String> = DEFAULT_HOSTS.iter().map(|h| h.to_string()).collect();
-    hosts.extend(
-        extra
-            .split(',')
-            .map(|h| h.trim().trim_start_matches("www.").to_lowercase())
-            .filter(|h| !h.is_empty()),
-    );
-    let list = serde_json::to_string(&hosts).ok()?;
-    let all = mode == "all";
-    let pac = format!(
-        "var H={list};var ALL={all};function FindProxyForURL(url,host){{\
-         if(url.substring(0,6)!=='https:')return 'DIRECT';\
-         host=host.toLowerCase();\
-         if(host==='localhost'||host==='127.0.0.1')return 'DIRECT';\
-         if(ALL)return '{target}; DIRECT';\
-         for(var i=0;i<H.length;i++){{var d=H[i];if(host===d||host.slice(-d.length-1)==='.'+d)return '{target}; DIRECT';}}\
-         return 'DIRECT';}}"
-    );
-    Some(format!(
-        "data:application/x-ns-proxy-autoconfig;base64,{}",
-        crate::base64(pac.as_bytes())
-    ))
+/// Live settings: (mode, user's proxy, extra hosts). Changing them needs no restart.
+static CFG: std::sync::RwLock<(String, String, String)> =
+    std::sync::RwLock::new((String::new(), String::new(), String::new()));
+
+pub fn configure(mode: &str, proxy: &str, extra: &str) {
+    if let Ok(mut c) = CFG.write() {
+        *c = (mode.into(), proxy.trim().into(), extra.into());
+    }
 }
 
-fn directive(custom: &str, local: Option<u16>) -> Option<String> {
-    let c = custom.trim();
-    if !c.is_empty() {
-        let (scheme, rest) = c.split_once("://").unwrap_or(("http", c));
-        let rest = rest.trim_end_matches('/');
-        return Some(match scheme.to_lowercase().as_str() {
-            "socks5" | "socks5h" | "socks" => format!("SOCKS5 {rest}"),
-            "socks4" => format!("SOCKS {rest}"),
-            "https" => format!("HTTPS {rest}"),
-            _ => format!("PROXY {rest}"),
-        });
+fn config() -> (String, String, String) {
+    CFG.read().map(|c| c.clone()).unwrap_or_default()
+}
+
+/// Every https request goes to the local helper, which decides what to do with it.
+pub fn pac_url(port: u16) -> String {
+    let pac = format!(
+        "function FindProxyForURL(url,host){{if(url.substring(0,6)!=='https:'||host==='localhost'||host==='127.0.0.1')return 'DIRECT';return 'PROXY 127.0.0.1:{port}; DIRECT';}}"
+    );
+    format!("data:application/x-ns-proxy-autoconfig;base64,{}", crate::base64(pac.as_bytes()))
+}
+
+fn selected(host: &str, mode: &str, extra: &str) -> bool {
+    let host = host.to_lowercase();
+    let is = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+    mode == "all"
+        || mode == "list"
+            && (DEFAULT_HOSTS.iter().any(|d| is(d))
+                || extra.split(',').map(|d| d.trim().trim_start_matches("www.").to_lowercase()).any(|d| !d.is_empty() && is(&d)))
+}
+
+/// Connects through the user's SOCKS5 or HTTP proxy.
+fn via(proxy: &str, host: &str, port: u16) -> Option<TcpStream> {
+    let (scheme, addr) = proxy.split_once("://").unwrap_or(("http", proxy));
+    let mut s = TcpStream::connect(addr.trim_end_matches('/')).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    if scheme.starts_with("socks") {
+        s.write_all(&[5, 1, 0]).ok()?;
+        let mut hello = [0u8; 2];
+        s.read_exact(&mut hello).ok()?;
+        let mut req = vec![5, 1, 0, 3, u8::try_from(host.len()).ok()?];
+        req.extend_from_slice(host.as_bytes());
+        req.extend_from_slice(&port.to_be_bytes());
+        s.write_all(&req).ok()?;
+        let mut head = [0u8; 4];
+        s.read_exact(&mut head).ok()?;
+        if head[1] != 0 {
+            return None;
+        }
+        let rest = match head[3] {
+            1 => 6,
+            4 => 18,
+            _ => {
+                let mut n = [0u8; 1];
+                s.read_exact(&mut n).ok()?;
+                n[0] as usize + 2
+            }
+        };
+        s.read_exact(&mut vec![0u8; rest]).ok()?;
+    } else {
+        write!(s, "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").ok()?;
+        let mut reply = Vec::new();
+        let mut b = [0u8; 1];
+        while !reply.ends_with(b"\r\n\r\n") && reply.len() < 8192 {
+            s.read_exact(&mut b).ok()?;
+            reply.push(b[0]);
+        }
+        if reply.split(|c| *c == b' ').nth(1) != Some(b"200".as_slice()) {
+            return None;
+        }
     }
-    local.map(|p| format!("PROXY 127.0.0.1:{p}"))
+    s.set_read_timeout(None).ok()?;
+    Some(s)
+}
+
+/// Reports "off", "on", "wait" or "fail" and replaces a dead WARP config.
+pub fn monitor(report: impl Fn(&'static str) + Send + 'static) {
+    thread::spawn(move || {
+        let (mut tick, mut fails, mut state) = (0u32, 0u32, "on");
+        let mut last = String::new();
+        let mut sent = "";
+        loop {
+            let (mode, proxy, _) = config();
+            let key = format!("{mode}|{proxy}");
+            if key != last {
+                (last, tick, fails, state) = (key, 0, 0, "on");
+            }
+            if mode == "off" {
+                state = "off";
+            } else if !proxy.is_empty() && tick % 15 == 0 {
+                #[cfg(feature = "warp")]
+                let ok = if proxy == crate::warp::PROXY {
+                    crate::warp::works()
+                } else {
+                    via(&proxy, "www.youtube.com", 443).is_some()
+                };
+                #[cfg(not(feature = "warp"))]
+                let ok = via(&proxy, "www.youtube.com", 443).is_some();
+                fails = if ok { 0 } else { fails + 1 };
+                state = if ok { "on" } else { "fail" };
+                // Second failure in a row, then at most about every 5 minutes.
+                #[cfg(feature = "warp")]
+                if proxy == crate::warp::PROXY && fails % 10 == 2 && !crate::private::is_private() {
+                    report("wait");
+                    state = if crate::warp::regenerate().is_ok() { "on" } else { "fail" };
+                }
+            }
+            // Wake the window only for news (and a few times while it is still loading).
+            if state != sent || tick < 5 || tick % 15 == 0 {
+                report(state);
+                sent = state;
+            }
+            tick = tick.wrapping_add(1);
+            thread::sleep(Duration::from_secs(2));
+        }
+    });
 }
 
 fn handle(mut client: TcpStream) -> std::io::Result<()> {
@@ -119,7 +194,15 @@ fn handle(mut client: TcpStream) -> std::io::Result<()> {
         None => (target.to_string(), 443),
     };
 
-    let server = match connect(&host, port) {
+    let (mode, proxy, extra) = config();
+    let chosen = selected(&host, &mode, &extra);
+    let upstream = if chosen && !proxy.is_empty() { via(&proxy, &host, port) } else { None };
+    // Without an upstream the chosen sites get the split handshake; the rest go untouched.
+    let split = chosen && upstream.is_none() && port == 443;
+    let direct = || {
+        if chosen { connect(&host, port) } else { TcpStream::connect((host.as_str(), port)).ok() }
+    };
+    let server = match upstream.or_else(direct) {
         Some(s) => s,
         None => {
             client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")?;
@@ -132,7 +215,7 @@ fn handle(mut client: TcpStream) -> std::io::Result<()> {
     server.set_nodelay(true)?;
 
     let mut server_w = server.try_clone()?;
-    if port == 443 {
+    if split {
         first_flight(&mut client, &mut server_w)?;
     }
     let mut client_w = client.try_clone()?;

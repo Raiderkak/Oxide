@@ -124,4 +124,34 @@
       sitesEl.append(b);
     });
   </script>
+  <div style="position:fixed;right:14px;bottom:14px;display:flex;gap:8px;z-index:5">
+    <button id="wp" style="padding:8px 14px;border:0;border-radius:99px;cursor:pointer;background:#0006;color:#fff">Обои</button>
+    <button id="wpx" style="padding:8px 14px;border:0;border-radius:99px;cursor:pointer;background:#0006;color:#fff" hidden>Убрать</button>
+  </div>
+  <input id="wpf" type="file" accept="image/*" hidden>
+  <script>
+    const setWall = (d) => {
+      document.body.style.background = d ? `url("${d}") center / cover fixed` : '';
+      document.querySelectorAll('.orb').forEach((o) => (o.hidden = !!d));
+      document.getElementById('wpx').hidden = !d;
+      // Keeps the clock and greeting readable on any picture.
+      document.querySelector('main').style.textShadow = d ? '0 1px 8px #000a' : '';
+    };
+    setWall((window.__rbStart || {}).wall);
+    document.getElementById('wp').onclick = () => document.getElementById('wpf').click();
+    document.getElementById('wpx').onclick = () => { setWall(''); window.ipc.postMessage('wall:'); };
+    document.getElementById('wpf').onchange = async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const img = await createImageBitmap(file);
+      const k = Math.min(1, 1920 / img.width);
+      const c = document.createElement('canvas');
+      c.width = img.width * k; c.height = img.height * k;
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      const d = c.toDataURL('image/jpeg', 0.82);
+      setWall(d);
+      window.ipc.postMessage('wall:' + d);
+      e.target.value = '';
+    };
+  </script>
 </body></html>

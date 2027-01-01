@@ -146,6 +146,9 @@
     <button class="btn" id="reload" title="Обновить (Ctrl+R)" onclick="ipc.postMessage('reload')"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/></svg></button>
     <div class="wrap"><input id="url" placeholder="Поиск или адрес" spellcheck="false" autocomplete="off"></div>
     <button class="btn" id="star" title="Закладка (Ctrl+D)" onclick="ipc.postMessage('bookmark')"><svg viewBox="0 0 24 24"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8-6.2-3.2-6.2 3.2L7 14.2 2 9.3l6.9-1z"/></svg></button>
+    <button class="btn" title="ИИ-помощник" onclick="ipc.postMessage('ai')">ИИ</button>
+    <button class="btn" id="byp" title="Обход" onclick="ipc.postMessage('bypasstoggle')"><svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/></svg></button>
+    <button class="btn" title="История и загрузки" onclick="ipc.postMessage('dlpanel')">⋮</button>
     <button class="btn" id="ext" title="Расширения" onclick="ipc.postMessage('extensions')">
       <svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><path d="M16.5 13v7M13 16.5h7"/></svg>
       <span class="cnt"></span>
@@ -185,6 +188,10 @@
       el.innerHTML = '<i class="dot"></i><span class="t"></span>' +
         '<button class="x"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>';
       el.onmousedown = e => { if (e.button === 0 && !e.target.closest('.x')) ipc.postMessage('select:' + t.id); };
+      let peek;
+      el.onmouseenter = () => { peek = setTimeout(() => ipc.postMessage('peek:' + t.id + ':' + Math.round(el.getBoundingClientRect().left)), 450); };
+      el.onmouseleave = () => { clearTimeout(peek); ipc.postMessage('peek:'); };
+      el.addEventListener('mousedown', () => clearTimeout(peek));
       el.onauxclick = e => { if (e.button === 1) ipc.postMessage('close:' + t.id); };
       el.querySelector('.x').onclick = e => { e.stopPropagation(); ipc.postMessage('close:' + t.id); };
       return el;
@@ -272,4 +279,64 @@
 
     ipc.postMessage('ready');
   </script>
+<style>
+#isle { position: fixed; top: 4px; left: 50%; z-index: 50; display: flex; align-items: center; gap: 10px;
+  height: 32px; max-width: 280px; padding: 0 12px; border-radius: 18px; background: #000; color: #fff;
+  font-size: 12px; white-space: nowrap; box-shadow: 0 6px 20px rgba(0,0,0,.35); cursor: pointer;
+  transform: translate(-50%, -48px) scale(.6); opacity: 0; pointer-events: none;
+  transition: transform .5s cubic-bezier(.34,1.56,.64,1), opacity .25s, max-width .5s cubic-bezier(.34,1.56,.64,1); }
+#isle.on { transform: translate(-50%, 0); opacity: 1; pointer-events: auto; }
+#isle:hover { max-width: 440px; }
+#isle span { overflow: hidden; text-overflow: ellipsis; }
+#isle i { display: flex; align-items: center; gap: 2px; height: 14px; flex: none; font-style: normal; }
+#isle b { width: 3px; height: 4px; border-radius: 2px; background: #7d8cff; }
+#isle.playing b { animation: eq .8s ease-in-out infinite alternate; }
+#isle b:nth-child(2) { animation-delay: -.5s; } #isle b:nth-child(3) { animation-delay: -.25s; }
+@keyframes eq { to { height: 14px; } }
+#isle .spin { width: 14px; height: 14px; flex: none; border-radius: 50%; border: 2px solid #444;
+  border-top-color: #fff; animation: turn .8s linear infinite; }
+@keyframes turn { to { transform: rotate(360deg); } }
+#isle button { border: 0; background: none; color: #fff; cursor: pointer; flex: none; font-size: 13px; }
+</style>
+<div id="isle"></div>
+<script>
+(() => {
+  const isle = document.getElementById('isle');
+  let media = null, download = null, timer = 0;
+  const add = (tag, text, cls) => {
+    const el = document.createElement(tag);
+    el.textContent = text || '';
+    if (cls) el.className = cls;
+    isle.appendChild(el);
+    return el;
+  };
+  const draw = () => {
+    isle.textContent = '';
+    isle.classList.toggle('on', !!(media || download));
+    isle.classList.toggle('playing', !download && !!media && media.playing);
+    if (download) {
+      if (download.state === 'run') add('i', '', 'spin');
+      else add('i', download.state === 'ok' ? '✓' : '✕');
+      add('span', download.name);
+    } else if (media) {
+      const bars = add('i');
+      for (let n = 0; n < 3; n++) bars.appendChild(document.createElement('b'));
+      add('span', media.title);
+      const button = add('button', media.playing ? '❚❚' : '▶');
+      button.onclick = (e) => { e.stopPropagation(); ipc.postMessage('media:toggle'); };
+    }
+  };
+  isle.onmousedown = (e) => e.stopPropagation();
+  isle.oncontextmenu = (e) => { e.preventDefault(); if (media && !download) ipc.postMessage('mini:' + media.id); };
+  isle.onclick = () => ipc.postMessage(download ? 'dlpanel' : 'select:' + media.id);
+  window.setMedia = (id, title, playing) => { media = id === null ? null : { id, title, playing }; draw(); };
+  window.islandDl = (name, state) => {
+    clearTimeout(timer);
+    download = { name, state };
+    draw();
+    if (state !== 'run') timer = setTimeout(() => { download = null; draw(); }, 3500);
+  };
+})();
+function setBypass(s){const b=document.getElementById('byp');b.style.color={on:'#34c759',wait:'#ff9f0a',fail:'#ff453a'}[s]||'';b.style.opacity=s==='off'?.45:1;b.title='Обход: '+{off:'выключен',on:'включён',wait:'подключается',fail:'не работает'}[s];}
+</script>
 </body></html>

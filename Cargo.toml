@@ -7,17 +7,21 @@ edition = "2021"
 tao = "0.32"
 wry = "0.50"
 serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
-self_update = { version = "0.41", default-features = false, features = ["rustls", "archive-zip", "compression-zip-deflate"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+self_update = { version = "0.41", default-features = false, features = ["rustls", "archive-zip", "compression-zip-deflate", "signatures"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Used only by the `chrome-ext` feature (direct access to WebView2 extension APIs).
 [target.'cfg(windows)'.dependencies]
+x25519-dalek = { version = "2", features = ["static_secrets"], optional = true }
+base64 = { version = "0.22", optional = true }
+getrandom = { version = "0.2", optional = true }
 webview2-com = { version = "0.36", optional = true }
 windows = { version = "0.60", optional = true }
 
 [features]
+warp = ["dep:x25519-dalek", "dep:base64", "dep:getrandom"]
 chrome-ext = ["dep:webview2-com", "dep:windows"]
 netblock = ["dep:webview2-com", "dep:windows"]
 
